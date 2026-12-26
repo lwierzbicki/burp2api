@@ -66,6 +66,8 @@ public class ApiConfig {
     private static final String SESSION_TAG_KEY = "session.tag";
     private static final String BIND_HOST_KEY = "api.bind";
     private static final String AUTH_TOKEN_KEY = "api.token";
+    private static final String ALLOWED_HOSTS_KEY = "api.allowed_hosts";
+    private static final String ALLOWED_ORIGINS_KEY = "api.allowed_origins";
     private static final String REST_URL_KEY = "scanner.rest.url";
     private static final String REST_KEY_KEY = "scanner.rest.key";
     private static final String RESOURCE_POOL_KEY = "scanner.rest.resource_pool";
@@ -80,6 +82,8 @@ public class ApiConfig {
     private String sessionTag;
     private String bindHost = DEFAULT_BIND_HOST;
     private String authToken = DEFAULT_AUTH_TOKEN;
+    private java.util.List<String> allowedHosts = java.util.List.of();
+    private java.util.List<String> allowedOrigins = java.util.List.of();
     private String restUrl = DEFAULT_REST_URL;
     private String restKey = DEFAULT_REST_KEY;
     private String resourcePool = DEFAULT_RESOURCE_POOL;
@@ -127,6 +131,8 @@ public class ApiConfig {
         // Network binding and optional bearer-token auth (agent access controls)
         this.bindHost = getStringProperty(properties, BIND_HOST_KEY, "BURP2API_BIND", DEFAULT_BIND_HOST);
         this.authToken = getStringProperty(properties, AUTH_TOKEN_KEY, "BURP2API_TOKEN", DEFAULT_AUTH_TOKEN);
+        this.allowedHosts = splitList(getStringProperty(properties, ALLOWED_HOSTS_KEY, "BURP2API_ALLOWED_HOSTS", ""));
+        this.allowedOrigins = splitList(getStringProperty(properties, ALLOWED_ORIGINS_KEY, "BURP2API_ALLOWED_ORIGINS", ""));
         if (!"127.0.0.1".equals(this.bindHost) && !"localhost".equals(this.bindHost)) {
             logger.warn("API is bound to non-loopback host '{}' - it may be reachable from other machines. "
                 + "Set BURP2API_TOKEN to require bearer-token authentication.", this.bindHost);
@@ -281,6 +287,19 @@ public class ApiConfig {
         return value != null ? value.trim() : defaultValue;
     }
     
+    /** Splits a comma-separated setting into its non-blank, trimmed entries. */
+    static java.util.List<String> splitList(String value) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (value != null) {
+            for (String part : value.split(",")) {
+                if (!part.isBlank()) {
+                    out.add(part.trim());
+                }
+            }
+        }
+        return java.util.List.copyOf(out);
+    }
+
     /**
      * Gets a boolean property with environment variable and default fallback.
      */
@@ -436,6 +455,16 @@ public class ApiConfig {
      */
     public String getAuthToken() {
         return authToken;
+    }
+
+    /** Extra {@code Host} header names accepted besides loopback and the bind address. */
+    public java.util.List<String> getAllowedHosts() {
+        return allowedHosts;
+    }
+
+    /** Browser origins (e.g. {@code https://tool.example}) allowed to call the API cross-origin. */
+    public java.util.List<String> getAllowedOrigins() {
+        return allowedOrigins;
     }
 
     /**

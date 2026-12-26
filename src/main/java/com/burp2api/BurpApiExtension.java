@@ -7,8 +7,6 @@ import com.burp2api.ui.ConfigurationPanel;
 import com.burp2api.database.DatabaseService;
 import com.burp2api.database.TrafficQueue;
 import com.burp2api.handlers.RouteHandler;
-import com.burp2api.logging.ProxyLogger;
-import com.burp2api.logging.RepeaterLogger;
 import com.burp2api.logging.AllToolsLogger;
 import com.burp2api.startup.StartupOperations;
 import com.burp2api.services.DatabaseMaintenanceService;
@@ -27,21 +25,19 @@ import java.util.concurrent.CompletableFuture;
  * STRATEGY 1: Real-time comprehensive capture from ALL tools (prevents data loss from Burp limits)
  * STRATEGY 2: Proxy history import for save file scenarios (only proxy data persists in saves)
  * 
- * @version 1.1.6
+ * @version 1.2.0
  */
 public class BurpApiExtension implements BurpExtension {
     
     private static final Logger logger = LoggerFactory.getLogger(BurpApiExtension.class);
     private static final String EXTENSION_NAME = "burp2api";
-    private static final String EXTENSION_VERSION = "1.1.6";
+    private static final String EXTENSION_VERSION = "1.2.0";
     
     private MontoyaApi api;
     private Javalin javalinApp;
     private DatabaseService databaseService;
     private TrafficQueue trafficQueue;
     private RouteHandler routeHandler;
-    private ProxyLogger proxyLogger;
-    private RepeaterLogger repeaterLogger;
     private AllToolsLogger allToolsLogger; // NEW: Comprehensive real-time capture
     private StartupOperations startupOperations; // NEW: Coordinated initialization
     private DatabaseMaintenanceService maintenanceService; // Automated DB maintenance
@@ -127,32 +123,11 @@ public class BurpApiExtension implements BurpExtension {
         // STRATEGY 1: Keep existing proven loggers + add comprehensive capture
         logger.info("[*] Strategy 1: Initializing proven traffic capture system...");
         
-        // Initialize loggers
-        this.repeaterLogger = new RepeaterLogger(api, trafficQueue, databaseService);
-        this.proxyLogger = new ProxyLogger(api, trafficQueue, databaseService);
-
-        // DISABLED: ProxyLogger DB capture (#53). AllToolsLogger's HTTP handler is
-        // notified of requests and responses for *every* Burp tool, Proxy included,
-        // and snapshots both bodies synchronously in the handler thread into one
-        // complete, content-hash-deduplicated proxy_traffic row (plus byte-exact
-        // request_raw/response_raw BLOBs). ProxyLogger captured the same proxied
-        // traffic a second time on the background TrafficQueue thread: it read the
-        // intercepted request/response bodies lazily off-thread and correlated each
-        // response to its request by a url+method+60s-window heuristic. Under
-        // concurrent SPA traffic that heuristic mis-matched and orphaned request
-        // rows, which then persisted with an empty response_body and a NULL
-        // status_code (content_hash was never set on this path, so it did not even
-        // dedupe against the good row). /proxy/search and /proxy/history read
-        // proxy_traffic.body/response_body and surfaced both rows, so an operator
-        // intermittently hit the empty-bodied ProxyLogger duplicate of a capture
-        // AllToolsLogger had already stored in full. Leaving Proxy to the single
-        // synchronous writer removes those empty duplicates. Mirrors the
-        // RepeaterLogger decision below.
-        logger.info("[!] ProxyLogger DB capture DISABLED - AllToolsLogger captures all Proxy traffic in one complete row (#53)");
-
-        // DISABLED: RepeaterLogger to eliminate conflict with AllToolsLogger
-        logger.info("[!] RepeaterLogger DISABLED - AllToolsLogger handles all traffic including Repeater");
-        
+        // All traffic is captured by AllToolsLogger alone: its HTTP handler sees every
+        // Burp tool (Proxy and Repeater included) and writes one complete proxy_traffic
+        // row synchronously. The former per-tool ProxyLogger/RepeaterLogger captured the
+        // same traffic a second time off-thread and produced empty-bodied duplicates
+        // (#53); both have been removed.
         // Add comprehensive logger for ALL other tools (Intruder, Scanner, etc.)
         allToolsLogger = new AllToolsLogger(api, databaseService, trafficQueue, config);
         allToolsLogger.initialize();
@@ -309,6 +284,7 @@ public class BurpApiExtension implements BurpExtension {
             javalinApp = Javalin.create(javalinConfig -> {
                 javalinConfig.showJavalinBanner = false;
                 javalinConfig.jsonMapper(routeHandler.getJsonMapper());
+                routeHandler.getAccessGuard().configure(javalinConfig);
             });
             
             // Register all routes (including new traffic source analytics)
@@ -340,15 +316,6 @@ public class BurpApiExtension implements BurpExtension {
                 allToolsLogger.shutdown();
             }
             
-            if (proxyLogger != null) {
-                logger.info("Shutting down ProxyLogger...");
-                proxyLogger.shutdown();
-            }
-            
-            if (repeaterLogger != null) {
-                logger.info("Shutting down RepeaterLogger...");
-                repeaterLogger.shutdown();
-            }
             
             // Shutdown traffic queue
             if (trafficQueue != null) {

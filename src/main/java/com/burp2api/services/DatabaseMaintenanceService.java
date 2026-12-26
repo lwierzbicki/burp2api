@@ -327,7 +327,7 @@ public class DatabaseMaintenanceService {
             logger.debug("{} skipped - writers busy, will retry next cycle", label);
             return false;
         }
-        try (Connection conn = databaseService.getWriteConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             op.run(conn);
             return true;
         } catch (SQLException e) {

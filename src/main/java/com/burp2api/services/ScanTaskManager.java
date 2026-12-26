@@ -311,7 +311,7 @@ public class ScanTaskManager {
     public List<Map<String, Object>> listTasks(String status, TaskType taskType, String sessionTag, int limit, int offset) {
         List<Map<String, Object>> tasks = new ArrayList<>();
         
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseReadConnection()) {
             StringBuilder sql = new StringBuilder("SELECT * FROM scan_tasks WHERE 1=1");
             List<Object> params = new ArrayList<>();
             
@@ -410,7 +410,7 @@ public class ScanTaskManager {
     // Private helper methods
     
     private void createDatabaseTables() throws SQLException {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             // Create scan_tasks table
             String createTasksTable = "CREATE TABLE IF NOT EXISTS scan_tasks (" +
                 "id TEXT PRIMARY KEY," +
@@ -604,7 +604,7 @@ public class ScanTaskManager {
     }
     
     private void persistTask(TaskInfo taskInfo) throws SQLException {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             String sql = "INSERT INTO scan_tasks (id, task_type, status, created_at, updated_at, config, session_tag) " +
                 "VALUES (?, ?, ?, ?, ?, ?, ?)";
             
@@ -623,7 +623,7 @@ public class ScanTaskManager {
     }
     
     private void updateTaskStatus(String taskId, String newStatus, Map<String, Object> results, String errorMessage) {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             String sql = "UPDATE scan_tasks " +
                 "SET status = ?, updated_at = ?, results = ?, error_message = ? " +
                 "WHERE id = ?";
@@ -655,7 +655,7 @@ public class ScanTaskManager {
     }
     
     private TaskInfo loadTaskFromDatabase(String taskId) {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseReadConnection()) {
             String sql = "SELECT * FROM scan_tasks WHERE id = ?";
             
             try (PreparedStatement stmt = conn.prepareStatement(sql)) {

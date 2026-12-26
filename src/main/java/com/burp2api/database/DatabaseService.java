@@ -46,14 +46,18 @@ import java.nio.charset.StandardCharsets;
 public class DatabaseService {
     
     private static final Logger logger = LoggerFactory.getLogger(DatabaseService.class);
+    private final ProxyHistoryImporter historyImporter = new ProxyHistoryImporter(this);
+    private final SavedQueryStore savedQueries = new SavedQueryStore(this);
+    private final BodySearchQueries bodySearch = new BodySearchQueries(this);
+    private final TrafficStatsQueries statsQueries = new TrafficStatsQueries(this);
     
     private final ApiConfig config;
-    private final MontoyaApi api;
-    private final SchemaManager schemaManager;
+    final MontoyaApi api;
+    final SchemaManager schemaManager;
     private final AtomicBoolean initialized = new AtomicBoolean(false);
-    private final AtomicBoolean shutdown = new AtomicBoolean(false);
+    final AtomicBoolean shutdown = new AtomicBoolean(false);
     
-    private Connection connection;
+    Connection connection;
     private ConnectionPool connectionPool;
 
     // Serializes EVERY writer (proxy/tool loggers, the traffic queue, HTTP
@@ -1029,7 +1033,8 @@ public class DatabaseService {
         }
         String sql = "SELECT request_raw, response_raw, request_raw_omitted, response_raw_omitted "
                    + "FROM proxy_traffic WHERE id = ?";
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, id);
             try (ResultSet rs = stmt.executeQuery()) {
                 if (rs.next()) {
@@ -1046,6 +1051,47 @@ public class DatabaseService {
         return null;
     }
     
+    /** One annotation column of the metadata row linked to the current proxy_traffic row. */
+    private static final String ANNOTATION_SUBQUERY =
+        "SELECT tm.%s FROM traffic_meta tm WHERE tm.proxy_traffic_id = proxy_traffic.id ORDER BY tm.id LIMIT 1";
+
+    private static boolean wantsAnnotations(Map<String, String> searchParams) {
+        return searchParams.containsKey("tags") || searchParams.containsKey("has_tags")
+            || searchParams.containsKey("has_comments") || searchParams.containsKey("comment");
+    }
+
+    /**
+     * Appends the tag/comment filters shared by {@link #searchTraffic} and
+     * {@link #getSearchCount}, so a page and its pagination total always agree.
+     * Each is an {@code EXISTS} over the metadata row linked by {@code proxy_traffic_id}.
+     */
+    private static void appendAnnotationFilters(StringBuilder sql, List<Object> params,
+                                                Map<String, String> searchParams, boolean caseInsensitive) {
+        final String exists = " AND EXISTS (SELECT 1 FROM traffic_meta tm WHERE tm.proxy_traffic_id = proxy_traffic.id AND ";
+        if (searchParams.containsKey("tags")) {
+            // Comma-separated: match when ANY of the tags is present.
+            sql.append(exists).append("(");
+            String[] tagArray = searchParams.get("tags").split(",");
+            for (int i = 0; i < tagArray.length; i++) {
+                if (i > 0) sql.append(" OR ");
+                sql.append("tm.tags LIKE ?");
+                params.add("%" + tagArray[i].trim() + "%");
+            }
+            sql.append("))");
+        }
+        if ("true".equalsIgnoreCase(searchParams.get("has_tags"))) {
+            sql.append(exists).append("tm.tags IS NOT NULL AND tm.tags != '')");
+        }
+        if ("true".equalsIgnoreCase(searchParams.get("has_comments"))) {
+            sql.append(exists).append("tm.comment IS NOT NULL AND tm.comment != '')");
+        }
+        if (searchParams.containsKey("comment")) {
+            sql.append(exists)
+               .append(caseInsensitive ? "LOWER(tm.comment) LIKE LOWER(?))" : "tm.comment LIKE ?)");
+            params.add("%" + searchParams.get("comment") + "%");
+        }
+    }
+
     /**
      * Searches for proxy traffic based on criteria with advanced filtering options.
      * Optimized for large databases with safety limits and performance hints.
@@ -1059,23 +1105,25 @@ public class DatabaseService {
             return new ArrayList<>();
         }
         
-        // Check if we need to join with traffic_meta for tag/comment filtering
-        boolean needsMetaJoin = searchParams.containsKey("tags") || searchParams.containsKey("has_tags") || 
-                               searchParams.containsKey("has_comments") || searchParams.containsKey("comment");
-        
+        // Tag/comment filters read traffic_meta through its exact proxy_traffic_id link
+        // (schema v14). Correlated subqueries rather than a JOIN: the two tables share
+        // column names (method, timestamp, session_tag, ...) and ids are independent
+        // counters, so a positional `p.id = tm.id` join read another request's
+        // annotation and made every plain column filter ambiguous (#21).
+        boolean needsMetaJoin = wantsAnnotations(searchParams);
+
         StringBuilder sql = new StringBuilder("SELECT ");
+        sql.append("id, timestamp, method, url, host, status_code, headers, body, response_headers, response_body, session_tag, content_hash, traffic_source, request_http_version, response_http_version, dns_resolution_time, connection_time, tls_negotiation_time, request_time, response_time, total_time");
         if (needsMetaJoin) {
-            sql.append("p.id, p.timestamp, p.method, p.url, p.host, p.status_code, p.headers, p.body, p.response_headers, p.response_body, p.session_tag, p.content_hash, p.traffic_source, p.request_http_version, p.response_http_version, p.dns_resolution_time, p.connection_time, p.tls_negotiation_time, p.request_time, p.response_time, p.total_time, tm.tags, tm.comment ");
-            sql.append("FROM proxy_traffic p LEFT JOIN traffic_meta tm ON p.id = tm.id WHERE 1=1");
-        } else {
-            sql.append("id, timestamp, method, url, host, status_code, headers, body, response_headers, response_body, session_tag, content_hash, traffic_source, request_http_version, response_http_version, dns_resolution_time, connection_time, tls_negotiation_time, request_time, response_time, total_time ");
-            sql.append("FROM proxy_traffic WHERE 1=1");
+            sql.append(", (").append(ANNOTATION_SUBQUERY.replace("%s", "tags")).append(") AS tags");
+            sql.append(", (").append(ANNOTATION_SUBQUERY.replace("%s", "comment")).append(") AS comment");
         }
+        sql.append(" FROM proxy_traffic WHERE 1=1");
         List<Object> params = new ArrayList<>();
         
         // Determine case sensitivity and table aliases
         boolean caseInsensitive = Boolean.parseBoolean(searchParams.getOrDefault("case_insensitive", "false"));
-        String tablePrefix = needsMetaJoin ? "p." : "";
+        String tablePrefix = "";
         String likeOperator = caseInsensitive ? " AND LOWER(" + tablePrefix + "url) LIKE LOWER(?)" : " AND " + tablePrefix + "url LIKE ?";
         String hostLikeOperator = caseInsensitive ? " AND LOWER(" + tablePrefix + "host) LIKE LOWER(?)" : " AND " + tablePrefix + "host LIKE ?";
         
@@ -1151,46 +1199,9 @@ public class DatabaseService {
         // Add incremental update support with "since" parameter
         addTimestampFiltering(sql, params, searchParams);
         
-        // Add tag and comment filtering (only when metadata join is available)
-        if (needsMetaJoin) {
-            if (searchParams.containsKey("tags")) {
-                // Support comma-separated tag search: "authentication,critical" 
-                String tags = searchParams.get("tags");
-                if (tags.contains(",")) {
-                    // Multiple tags - check if ANY of them match
-                    String[] tagArray = tags.split(",");
-                    sql.append(" AND (");
-                    for (int i = 0; i < tagArray.length; i++) {
-                        if (i > 0) sql.append(" OR ");
-                        sql.append("tm.tags LIKE ?");
-                        params.add("%" + tagArray[i].trim() + "%");
-                    }
-                    sql.append(")");
-                } else {
-                    // Single tag
-                    sql.append(" AND tm.tags LIKE ?");
-                    params.add("%" + tags + "%");
-                }
-            }
-            
-            if (searchParams.containsKey("has_tags") && "true".equalsIgnoreCase(searchParams.get("has_tags"))) {
-                sql.append(" AND tm.tags IS NOT NULL AND tm.tags != ''");
-            }
-            
-            if (searchParams.containsKey("has_comments") && "true".equalsIgnoreCase(searchParams.get("has_comments"))) {
-                sql.append(" AND tm.comment IS NOT NULL AND tm.comment != ''");
-            }
-            
-            if (searchParams.containsKey("comment")) {
-                if (caseInsensitive) {
-                    sql.append(" AND LOWER(tm.comment) LIKE LOWER(?)");
-                } else {
-                    sql.append(" AND tm.comment LIKE ?");
-                }
-                params.add("%" + searchParams.get("comment") + "%");
-            }
-        }
-        
+        // Add tag and comment filtering
+        appendAnnotationFilters(sql, params, searchParams, caseInsensitive);
+
         // Add ordering - support sort and order parameters
         String sortColumn = searchParams.getOrDefault("sort", "timestamp");
         String sortOrder = searchParams.getOrDefault("order", "desc");
@@ -1462,6 +1473,7 @@ public class DatabaseService {
         
         // Add incremental update support with "since" parameter
         addTimestampFiltering(sql, params, searchParams);
+         appendAnnotationFilters(sql, params, searchParams, caseInsensitive);
 
         // Per-thread pooled read connection, matching searchTraffic (#52).
         Connection conn = acquireReadConnection();
@@ -1497,7 +1509,7 @@ public class DatabaseService {
      * @param timestampStr The timestamp string to parse
      * @return SQL Timestamp object
      */
-    private Timestamp parseTimestamp(String timestampStr) {
+    Timestamp parseTimestamp(String timestampStr) {
         try {
             // Handle ISO 8601 format (e.g., "2024-05-30T19:20:00Z" or "2024-05-30T19:20:00")
             LocalDateTime localDateTime;
@@ -1702,6 +1714,88 @@ public class DatabaseService {
     }
 
     /**
+     * Lease a read connection for code outside this class. Use in try-with-resources:
+     * {@code close()} hands the connection back and never closes the shared
+     * {@link #connection}. Never wrap {@link #getConnection()} in try-with-resources -
+     * that closes the one connection every fallback path depends on.
+     */
+    public Connection leaseReadConnection() throws SQLException {
+        ReadLease lease = new ReadLease();
+        return leasedView(lease.conn, lease);
+    }
+
+    /**
+     * Lease a write connection for code outside this class. Holds the global write
+     * lock until {@code close()}, so keep the block to one logical write.
+     */
+    public Connection leaseWriteConnection() throws SQLException {
+        WriteLease lease = new WriteLease();
+        return leasedView(lease.conn, lease);
+    }
+
+    /** A view of {@code target} whose {@code close()} releases {@code lease} exactly once. */
+    private static Connection leasedView(Connection target, AutoCloseable lease) {
+        final java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+        return (Connection) java.lang.reflect.Proxy.newProxyInstance(
+            DatabaseService.class.getClassLoader(), new Class<?>[] {Connection.class},
+            (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "close":
+                        if (released.compareAndSet(false, true)) {
+                            lease.close();
+                        }
+                        return null;
+                    case "isClosed":
+                        return released.get() || target.isClosed();
+                    default:
+                        if (released.get() && method.getDeclaringClass() == Connection.class) {
+                            throw new SQLException("Leased connection already released");
+                        }
+                        try {
+                            return method.invoke(target, args);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                }
+            });
+    }
+
+    /** A schema capability check, e.g. {@code schemaManager::isSavedQueriesAvailable}. */
+    interface SchemaProbe {
+        boolean test(Connection connection) throws SQLException;
+    }
+
+    /** Runs a schema probe on a leased read connection rather than the shared one. */
+    boolean schemaCheck(SchemaProbe probe) throws SQLException {
+        try (ReadLease lease = new ReadLease()) {
+            return probe.test(lease.conn);
+        }
+    }
+
+    /**
+     * A read connection leased for one query. Wraps {@link #acquireReadConnection()} /
+     * {@link #releaseReadConnection(Connection)} for try-with-resources, so every
+     * read runs on its own pooled connection instead of the single shared
+     * {@link #connection}, which SQLite's JDBC driver cannot serve to two threads at
+     * once (#52). Declare it before the statement so the statement closes first.
+     */
+    final class ReadLease implements AutoCloseable {
+        final Connection conn;
+
+        ReadLease() throws SQLException {
+            this.conn = acquireReadConnection();
+            if (this.conn == null) {
+                throw new SQLException("No database connection available");
+            }
+        }
+
+        @Override
+        public void close() {
+            releaseReadConnection(conn);
+        }
+    }
+
+    /**
      * A write connection leased for the duration of a single logical write
      * operation - one {@code INSERT} plus its {@code last_insert_rowid()} read,
      * or one multi-statement transaction (#37).
@@ -1798,40 +1892,6 @@ public class DatabaseService {
         sharedWriteLock.unlock();
     }
 
-    /**
-     * Apply performance PRAGMA settings to existing connection.
-     * Call this method to force-apply optimizations to already established connections.
-     */
-    public void forceApplyPerformanceSettings() {
-        logger.info("Force-applying performance PRAGMA settings to existing connection...");
-        
-        try (Statement stmt = getConnection().createStatement()) {
-            // Apply the same optimizations as configureConnection()
-            stmt.execute("PRAGMA cache_size=-" + ConnectionPool.CACHE_SIZE_KIB);
-            logger.info("Cache size force-applied: {} KiB", ConnectionPool.CACHE_SIZE_KIB);
-            
-            stmt.execute("PRAGMA temp_store=memory");
-            logger.info("Temp store force-applied: memory");
-            
-            stmt.execute("PRAGMA mmap_size=268435456");
-            logger.info("Memory mapping force-applied: 256MB");
-            
-            stmt.execute("PRAGMA busy_timeout=30000");
-            logger.info("Busy timeout force-applied: 30s");
-            
-            stmt.execute("PRAGMA foreign_keys=ON");
-            logger.info("Foreign keys force-applied");
-            
-            stmt.execute("PRAGMA optimize");
-            logger.info("Database optimization force-applied");
-            
-            logger.info("Performance settings successfully force-applied to existing connection");
-            
-        } catch (SQLException e) {
-            logger.error("Failed to force-apply performance settings: {}", e.getMessage());
-        }
-    }
-    
     /**
      * Deletes traffic records by session tag.
      * 
@@ -1931,7 +1991,7 @@ public class DatabaseService {
      * @param responseBody Response body (optional)
      * @return SHA-256 hash of the combined content
      */
-    private String generateContentHash(String method, String url, String headers, String body, 
+    String generateContentHash(String method, String url, String headers, String body, 
                                      String responseHeaders, String responseBody) {
         try {
             StringBuilder content = new StringBuilder();
@@ -1985,7 +2045,8 @@ public class DatabaseService {
         
         String sql = "SELECT COUNT(*) FROM proxy_traffic WHERE method = ? AND url = ? AND host = ? AND content_hash = ?";
         
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setString(1, method);
             stmt.setString(2, url);
             stmt.setString(3, host);
@@ -2001,177 +2062,6 @@ public class DatabaseService {
         }
         
         return false;
-    }
-    
-    /**
-     * Removes duplicate records from the database and logs the operation.
-     * 
-     * @param sessionTag Optional session tag to filter duplicates
-     * @return Map with deduplication results
-     */
-    public Map<String, Object> removeDuplicateRecords(String sessionTag) {
-        if (shutdown.get() || connection == null) {
-            return Map.of("error", "Database not available");
-        }
-        
-        Map<String, Object> result = new HashMap<>();
-        int recordsProcessed = 0;
-        int duplicatesFound = 0;
-        int duplicatesRemoved = 0;
-        
-        try {
-            // First, identify duplicates
-            StringBuilder findDuplicatesSql = new StringBuilder(
-                "SELECT method, url, host, content_hash, COUNT(*) as count, " +
-                "GROUP_CONCAT(id) as ids " +
-                "FROM proxy_traffic WHERE 1=1"
-            );
-            
-            List<Object> params = new ArrayList<>();
-            if (sessionTag != null && !sessionTag.isEmpty()) {
-                findDuplicatesSql.append(" AND session_tag = ?");
-                params.add(sessionTag);
-            }
-            
-            findDuplicatesSql.append(" GROUP BY method, url, host, content_hash HAVING count > 1");
-            
-            try (PreparedStatement stmt = getConnection().prepareStatement(findDuplicatesSql.toString())) {
-                for (int i = 0; i < params.size(); i++) {
-                    stmt.setObject(i + 1, params.get(i));
-                }
-                
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        duplicatesFound++;
-                        String ids = rs.getString("ids");
-                        int count = rs.getInt("count");
-                        recordsProcessed += count;
-                        
-                        // Keep the first record (lowest ID) and delete the rest
-                        String[] idArray = ids.split(",");
-                        for (int i = 1; i < idArray.length; i++) {
-                            try {
-                                long idToDelete = Long.parseLong(idArray[i].trim());
-                                String deleteSql = "DELETE FROM proxy_traffic WHERE id = ?";
-                                try (WriteLease lease = new WriteLease();
-                                     PreparedStatement deleteStmt = lease.conn.prepareStatement(deleteSql)) {
-                                    deleteStmt.setLong(1, idToDelete);
-                                    int deleted = deleteStmt.executeUpdate();
-                                    if (deleted > 0) {
-                                        duplicatesRemoved++;
-                                    }
-                                }
-                            } catch (NumberFormatException e) {
-                                logger.warn("Invalid ID format in duplicate removal: {}", idArray[i]);
-                            }
-                        }
-                    }
-                }
-            }
-            
-            // Log the deduplication operation
-            String logSql = "INSERT INTO deduplication_log " +
-                          "(operation_type, records_processed, duplicates_found, duplicates_removed, session_tag) " +
-                          "VALUES (?, ?, ?, ?, ?)";
-            
-            // Isolate the INSERT on a leased write connection (see storeRequest / #37).
-            try (WriteLease lease = new WriteLease();
-                 PreparedStatement logStmt = lease.conn.prepareStatement(logSql)) {
-                logStmt.setString(1, "MANUAL_DEDUPLICATION");
-                logStmt.setInt(2, recordsProcessed);
-                logStmt.setInt(3, duplicatesFound);
-                logStmt.setInt(4, duplicatesRemoved);
-                logStmt.setString(5, sessionTag);
-                logStmt.executeUpdate();
-            }
-            
-            result.put("operation", "deduplication_completed");
-            result.put("records_processed", recordsProcessed);
-            result.put("duplicate_groups_found", duplicatesFound);
-            result.put("duplicate_records_removed", duplicatesRemoved);
-            result.put("session_tag", sessionTag);
-            result.put("timestamp", System.currentTimeMillis());
-            
-            logger.info("Deduplication completed: {} duplicates removed from {} groups", 
-                       duplicatesRemoved, duplicatesFound);
-            
-        } catch (SQLException e) {
-            logger.error("Failed to remove duplicate records", e);
-            result.put("error", "Deduplication failed: " + e.getMessage());
-        }
-        
-        return result;
-    }
-    
-    /**
-     * Gets deduplication statistics and history.
-     * 
-     * @return Map with deduplication information
-     */
-    public Map<String, Object> getDeduplicationStats() {
-        if (shutdown.get() || connection == null) {
-            return Map.of("error", "Database not available");
-        }
-        
-        Map<String, Object> stats = new HashMap<>();
-        
-        try {
-            // Get current duplicate count
-            String duplicateCountSql = "SELECT COUNT(*) as total_duplicates FROM (" +
-                                     "SELECT method, url, host, content_hash, COUNT(*) as count " +
-                                     "FROM proxy_traffic " +
-                                     "GROUP BY method, url, host, content_hash " +
-                                     "HAVING count > 1" +
-                                     ")";
-            
-            try (PreparedStatement stmt = getConnection().prepareStatement(duplicateCountSql)) {
-                try (ResultSet rs = stmt.executeQuery()) {
-                    if (rs.next()) {
-                        stats.put("current_duplicate_groups", rs.getInt("total_duplicates"));
-                    }
-                }
-            }
-            
-            // Get total records with no content hash (need migration)
-            String noHashSql = "SELECT COUNT(*) as no_hash_count FROM proxy_traffic WHERE content_hash IS NULL";
-            try (PreparedStatement stmt = getConnection().prepareStatement(noHashSql)) {
-                try (ResultSet rs = stmt.executeQuery()) {
-                    if (rs.next()) {
-                        stats.put("records_without_hash", rs.getInt("no_hash_count"));
-                    }
-                }
-            }
-            
-            // Get deduplication history
-            String historySql = "SELECT operation_type, operation_timestamp, records_processed, " +
-                              "duplicates_found, duplicates_removed, session_tag " +
-                              "FROM deduplication_log ORDER BY operation_timestamp DESC LIMIT 10";
-            
-            List<Map<String, Object>> history = new ArrayList<>();
-            try (PreparedStatement stmt = getConnection().prepareStatement(historySql)) {
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        Map<String, Object> operation = new HashMap<>();
-                        operation.put("operation_type", rs.getString("operation_type"));
-                        operation.put("timestamp", rs.getTimestamp("operation_timestamp"));
-                        operation.put("records_processed", rs.getInt("records_processed"));
-                        operation.put("duplicates_found", rs.getInt("duplicates_found"));
-                        operation.put("duplicates_removed", rs.getInt("duplicates_removed"));
-                        operation.put("session_tag", rs.getString("session_tag"));
-                        history.add(operation);
-                    }
-                }
-            }
-            
-            stats.put("deduplication_history", history);
-            stats.put("timestamp", System.currentTimeMillis());
-            
-        } catch (SQLException e) {
-            logger.error("Failed to get deduplication statistics", e);
-            stats.put("error", "Failed to get statistics: " + e.getMessage());
-        }
-        
-        return stats;
     }
     
     /**
@@ -2853,241 +2743,6 @@ public class DatabaseService {
     }
 
     /**
-     * Search traffic using the normalized schema with enhanced filtering
-     */
-    public List<Map<String, Object>> searchTrafficNormalized(Map<String, Object> searchParams, 
-                                                             int limit, int offset) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        // Fall back to legacy search if normalized schema not available
-        try {
-            if (!schemaManager.isNormalizedSchemaAvailable(connection)) {
-                // Convert params and use legacy search
-                Map<String, String> legacyParams = new HashMap<>();
-                if (searchParams != null) {
-                    searchParams.forEach((k, v) -> legacyParams.put(k, v != null ? v.toString() : null));
-                }
-                return searchTraffic(legacyParams);
-            }
-        } catch (SQLException e) {
-            logger.error("Error checking normalized schema availability", e);
-            return new ArrayList<>();
-        }
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        long queryStartTime = System.currentTimeMillis();
-        
-        // Build optimized query using normalized tables
-        StringBuilder sql = new StringBuilder();
-        sql.append("SELECT tm.id, tm.timestamp, tm.method, tm.url, tm.host, tm.session_tag, tm.tool_source, ")
-           .append("tm.tags, tm.comment, tm.replayed_from, ")
-           .append("tr.headers, tr.body, tr.body_size, tr.content_type as request_content_type, ")
-           .append("tres.status_code, tres.headers as response_headers, tres.body as response_body, ")
-           .append("tres.body_size as response_body_size, tres.content_type as response_content_type, ")
-           .append("tres.response_time_ms ")
-           .append("FROM traffic_meta tm ")
-           .append("LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id ")
-           .append("LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id ");
-        
-        List<Object> params = new ArrayList<>();
-        
-        // Add WHERE conditions
-        if (searchParams != null && !searchParams.isEmpty()) {
-            sql.append("WHERE 1=1 ");
-            
-            if (searchParams.containsKey("method")) {
-                sql.append("AND tm.method = ? ");
-                params.add(searchParams.get("method"));
-            }
-            
-            // Handle host filtering (single or multiple)
-            addHostFilteringFromObjectMap(sql, params, searchParams, false, "tm.host");
-            
-            if (searchParams.containsKey("url")) {
-                sql.append("AND tm.url LIKE ? ");
-                params.add("%" + searchParams.get("url") + "%");
-            }
-            
-            if (searchParams.containsKey("status_code")) {
-                sql.append("AND tres.status_code = ? ");
-                params.add(searchParams.get("status_code"));
-            }
-            
-            if (searchParams.containsKey("session_tag")) {
-                sql.append("AND tm.session_tag = ? ");
-                params.add(searchParams.get("session_tag"));
-            }
-            
-            if (searchParams.containsKey("tool_source")) {
-                sql.append("AND tm.tool_source = ? ");
-                params.add(searchParams.get("tool_source"));
-            }
-            
-            if (searchParams.containsKey("start_time")) {
-                sql.append("AND tm.timestamp >= ? ");
-                params.add(parseTimestamp(searchParams.get("start_time").toString()));
-            }
-            
-            if (searchParams.containsKey("end_time")) {
-                sql.append("AND tm.timestamp <= ? ");
-                params.add(parseTimestamp(searchParams.get("end_time").toString()));
-            }
-            
-            // Enhanced search parameters
-            if (searchParams.containsKey("tags")) {
-                sql.append("AND tm.tags LIKE ? ");
-                params.add("%" + searchParams.get("tags") + "%");
-            }
-            
-            if (searchParams.containsKey("comment")) {
-                sql.append("AND tm.comment LIKE ? ");
-                params.add("%" + searchParams.get("comment") + "%");
-            }
-            
-            if (searchParams.containsKey("replayed_from")) {
-                sql.append("AND tm.replayed_from = ? ");
-                params.add(searchParams.get("replayed_from"));
-            }
-            
-            if (searchParams.containsKey("request_body_contains")) {
-                sql.append("AND tr.body LIKE ? ");
-                params.add("%" + searchParams.get("request_body_contains") + "%");
-            }
-        }
-        
-        // Add ordering and pagination
-        sql.append("ORDER BY tm.timestamp DESC ");
-        sql.append("LIMIT ? OFFSET ?");
-        params.add(limit);
-        params.add(offset);
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql.toString())) {
-            // Set parameters
-            for (int i = 0; i < params.size(); i++) {
-                stmt.setObject(i + 1, params.get(i));
-            }
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> record = new HashMap<>();
-                    record.put("id", rs.getLong("id"));
-                    record.put("timestamp", rs.getTimestamp("timestamp"));
-                    record.put("method", rs.getString("method"));
-                    record.put("url", rs.getString("url"));
-                    record.put("host", rs.getString("host"));
-                    record.put("session_tag", rs.getString("session_tag"));
-                    record.put("tool_source", rs.getString("tool_source"));
-                    record.put("tags", rs.getString("tags"));
-                    record.put("comment", rs.getString("comment"));
-                    record.put("replayed_from", rs.getObject("replayed_from"));
-                    record.put("headers", rs.getString("headers"));
-                    record.put("body", rs.getString("body"));
-                    record.put("body_size", rs.getInt("body_size"));
-                    record.put("request_content_type", rs.getString("request_content_type"));
-                    record.put("status_code", rs.getObject("status_code"));
-                    record.put("response_headers", rs.getString("response_headers"));
-                    record.put("response_body", rs.getString("response_body"));
-                    record.put("response_body_size", rs.getInt("response_body_size"));
-                    record.put("response_content_type", rs.getString("response_content_type"));
-                    record.put("response_time_ms", rs.getInt("response_time_ms"));
-                    results.add(record);
-                }
-            }
-            
-            long queryTime = System.currentTimeMillis() - queryStartTime;
-            logger.debug("Normalized search completed: {} results in {}ms", results.size(), queryTime);
-            
-            // Log slow queries for performance monitoring
-            if (queryTime > 5000) {
-                logger.warn("Slow normalized query: {}ms for {} results", queryTime, results.size());
-            }
-            
-        } catch (SQLException e) {
-            logger.error("Failed to search normalized traffic", e);
-        }
-        
-        return results;
-    }
-    
-    /**
-     * Perform full-text search using FTS5 if available
-     */
-    public List<Map<String, Object>> searchTrafficFullText(String searchQuery, int limit, int offset) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        // Check if FTS5 is available
-        try {
-            if (!schemaManager.isFTS5SearchAvailable(connection)) {
-                logger.warn("FTS5 search not available, falling back to LIKE search");
-                return searchTrafficLike(searchQuery, limit, offset);
-            }
-        } catch (SQLException e) {
-            logger.error("Error checking FTS5 availability", e);
-            return new ArrayList<>();
-        }
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        long queryStartTime = System.currentTimeMillis();
-        
-        String sql = "SELECT tm.id, tm.timestamp, tm.method, tm.url, tm.host, tm.session_tag, tm.tool_source, " +
-                    "tr.headers, tr.body, tres.status_code, tres.headers as response_headers, tres.body as response_body " +
-                    "FROM response_index ri " +
-                    "JOIN traffic_meta tm ON tm.id = ri.traffic_meta_id " +
-                    "LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id " +
-                    "LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id " +
-                    "WHERE response_index MATCH ? " +
-                    "ORDER BY tm.timestamp DESC " +
-                    "LIMIT ? OFFSET ?";
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setString(1, searchQuery);
-            stmt.setInt(2, limit);
-            stmt.setInt(3, offset);
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> record = new HashMap<>();
-                    record.put("id", rs.getLong("id"));
-                    record.put("timestamp", rs.getTimestamp("timestamp"));
-                    record.put("method", rs.getString("method"));
-                    record.put("url", rs.getString("url"));
-                    record.put("host", rs.getString("host"));
-                    record.put("session_tag", rs.getString("session_tag"));
-                    record.put("tool_source", rs.getString("tool_source"));
-                    record.put("headers", rs.getString("headers"));
-                    record.put("body", rs.getString("body"));
-                    record.put("status_code", rs.getObject("status_code"));
-                    record.put("response_headers", rs.getString("response_headers"));
-                    record.put("response_body", rs.getString("response_body"));
-                    results.add(record);
-                }
-            }
-            
-            long queryTime = System.currentTimeMillis() - queryStartTime;
-            logger.debug("FTS5 search completed: {} results in {}ms", results.size(), queryTime);
-            
-        } catch (SQLException e) {
-            logger.error("Failed to perform FTS5 search", e);
-        }
-        
-        return results;
-    }
-    
-    /**
-     * Fallback LIKE-based search when FTS5 is not available
-     */
-    private List<Map<String, Object>> searchTrafficLike(String searchQuery, int limit, int offset) {
-        Map<String, Object> searchParams = new HashMap<>();
-        // Simple fallback - search in URL
-        searchParams.put("url", searchQuery);
-        return searchTrafficNormalized(searchParams, limit, offset);
-    }
-
-    /**
      * Gets a traffic record by ID for replay purposes.
      * 
      * @param id The record ID
@@ -3100,7 +2755,8 @@ public class DatabaseService {
         
         String sql = "SELECT * FROM proxy_traffic WHERE id = ?";
         
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, id);
             
             try (ResultSet rs = stmt.executeQuery()) {
@@ -3139,199 +2795,7 @@ public class DatabaseService {
      * @return Statistics data grouped by various dimensions
      */
     public Map<String, Object> getTrafficStats(Map<String, String> searchParams) {
-        if (shutdown.get()) {
-            return new HashMap<>();
-        }
-        
-        Connection conn = getConnection();
-        if (conn == null) {
-            logger.error("Database connection is null in getTrafficStats, returning empty stats");
-            return new HashMap<>();
-        }
-        
-        Map<String, Object> stats = new HashMap<>();
-
-        logger.debug("getTrafficStats called with params: {}", searchParams);
-
-        try {
-            // Build base WHERE clause from search parameters
-            StringBuilder whereClause = new StringBuilder("WHERE 1=1");
-            List<Object> parameters = new ArrayList<>();
-            
-            // Handle host filtering (single or multiple)
-            addHostFiltering(whereClause, parameters, searchParams, false);
-            if (searchParams.containsKey("method")) {
-                whereClause.append(" AND method = ?");
-                parameters.add(searchParams.get("method"));
-            }
-            if (searchParams.containsKey("session_tag")) {
-                whereClause.append(" AND session_tag = ?");
-                parameters.add(searchParams.get("session_tag"));
-            }
-            if (searchParams.containsKey("start_time")) {
-                whereClause.append(" AND timestamp >= ?");
-                parameters.add(parseTimestamp(searchParams.get("start_time")));
-            }
-            if (searchParams.containsKey("end_time")) {
-                whereClause.append(" AND timestamp <= ?");
-                parameters.add(parseTimestamp(searchParams.get("end_time")));
-            }
-            
-            // Add incremental update support with "since" parameter
-            addTimestampFiltering(whereClause, parameters, searchParams);
-            
-            // Total count
-            String totalSql = "SELECT COUNT(*) as total FROM proxy_traffic " + whereClause;
-            try (PreparedStatement stmt = conn.prepareStatement(totalSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                if (rs.next()) {
-                    stats.put("total_requests", rs.getLong("total"));
-                }
-            }
-            
-            // Count of requests with responses
-            String completedSql = "SELECT COUNT(*) as completed FROM proxy_traffic " + 
-                                whereClause + " AND status_code IS NOT NULL";
-            try (PreparedStatement stmt = conn.prepareStatement(completedSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                if (rs.next()) {
-                    stats.put("completed_requests", rs.getLong("completed"));
-                }
-            }
-            
-            // Count of orphaned requests (no response)
-            String orphanedSql = "SELECT COUNT(*) as orphaned FROM proxy_traffic " + 
-                                whereClause + " AND status_code IS NULL";
-            try (PreparedStatement stmt = conn.prepareStatement(orphanedSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                if (rs.next()) {
-                    stats.put("orphaned_requests", rs.getLong("orphaned"));
-                }
-            }
-            
-            // Recent orphaned requests (last 10 minutes)
-            String recentOrphanedSql = "SELECT COUNT(*) as recent_orphaned FROM proxy_traffic " + 
-                                     whereClause + " AND status_code IS NULL " +
-                                     "AND timestamp > datetime('now', '-10 minutes')";
-            try (PreparedStatement stmt = conn.prepareStatement(recentOrphanedSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                if (rs.next()) {
-                    stats.put("recent_orphaned_requests", rs.getLong("recent_orphaned"));
-                }
-            }
-            
-            // Stats by host - support configurable limit
-            String hostLimit = "";
-            if (searchParams.containsKey("all_hosts") && "true".equals(searchParams.get("all_hosts"))) {
-                // No limit when all_hosts=true
-                hostLimit = "";
-            } else if (searchParams.containsKey("host_limit")) {
-                try {
-                    int limit = Integer.parseInt(searchParams.get("host_limit"));
-                    if (limit > 0 && limit <= 10000) { // Cap at reasonable maximum
-                        hostLimit = " LIMIT " + limit;
-                    } else {
-                        hostLimit = " LIMIT 50"; // Default fallback
-                    }
-                } catch (NumberFormatException e) {
-                    hostLimit = " LIMIT 50"; // Default fallback
-                }
-            } else {
-                hostLimit = " LIMIT 50"; // Default behavior
-            }
-            
-            String hostSql = "SELECT host, COUNT(*) as count FROM proxy_traffic " + 
-                           whereClause + " GROUP BY host ORDER BY count DESC" + hostLimit;
-            try (PreparedStatement stmt = conn.prepareStatement(hostSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> hostStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> hostStat = new HashMap<>();
-                    hostStat.put("host", rs.getString("host"));
-                    hostStat.put("count", rs.getLong("count"));
-                    hostStats.add(hostStat);
-                }
-                stats.put("by_host", hostStats);
-            }
-            
-            // Stats by method
-            String methodSql = "SELECT method, COUNT(*) as count FROM proxy_traffic " + 
-                             whereClause + " GROUP BY method ORDER BY count DESC";
-            try (PreparedStatement stmt = conn.prepareStatement(methodSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> methodStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> methodStat = new HashMap<>();
-                    methodStat.put("method", rs.getString("method"));
-                    methodStat.put("count", rs.getLong("count"));
-                    methodStats.add(methodStat);
-                }
-                stats.put("by_method", methodStats);
-            }
-            
-            // Stats by status code
-            String statusSql = "SELECT status_code, COUNT(*) as count FROM proxy_traffic " + 
-                             whereClause + " AND status_code IS NOT NULL GROUP BY status_code ORDER BY count DESC";
-            try (PreparedStatement stmt = conn.prepareStatement(statusSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> statusStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> statusStat = new HashMap<>();
-                    statusStat.put("status_code", rs.getInt("status_code"));
-                    statusStat.put("count", rs.getLong("count"));
-                    statusStats.add(statusStat);
-                }
-                stats.put("by_status_code", statusStats);
-            }
-            
-            // Stats by session tag
-            String sessionSql = "SELECT session_tag, COUNT(*) as count FROM proxy_traffic " + 
-                              whereClause + " GROUP BY session_tag ORDER BY count DESC LIMIT 20";
-            try (PreparedStatement stmt = conn.prepareStatement(sessionSql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> sessionStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> sessionStat = new HashMap<>();
-                    sessionStat.put("session_tag", rs.getString("session_tag"));
-                    sessionStat.put("count", rs.getLong("count"));
-                    sessionStats.add(sessionStat);
-                }
-                stats.put("by_session_tag", sessionStats);
-            }
-            
-        } catch (SQLException e) {
-            logger.error("CRITICAL: Failed to get traffic statistics - SQL Error: {}", e.getMessage(), e);
-            stats.put("error", "Database query failed: " + e.getMessage());
-        } catch (Exception e) {
-            logger.error("CRITICAL: Unexpected error in getTrafficStats: {}", e.getMessage(), e);
-            stats.put("error", "Unexpected error: " + e.getMessage());
-        }
-        
-        return stats;
+        return statsQueries.getTrafficStats(searchParams);
     }
     
     /**
@@ -3340,110 +2804,7 @@ public class DatabaseService {
      * @return Statistics data grouped by traffic source
      */
     public Map<String, Object> getTrafficStatsBySource() {
-        if (shutdown.get()) {
-            return new HashMap<>();
-        }
-        
-        Connection conn = getConnection();
-        if (conn == null) {
-            logger.error("Database connection is null in getTrafficStatsBySource, returning empty stats");
-            return new HashMap<>();
-        }
-        
-        Map<String, Object> stats = new HashMap<>();
-        
-        try {
-            // Total count by traffic source
-            String sourceSql = "SELECT traffic_source, COUNT(*) as count FROM proxy_traffic " +
-                             "GROUP BY traffic_source ORDER BY count DESC";
-            
-            try (PreparedStatement stmt = conn.prepareStatement(sourceSql)) {
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> sourceStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> sourceStat = new HashMap<>();
-                    sourceStat.put("source", rs.getString("traffic_source"));
-                    sourceStat.put("count", rs.getLong("count"));
-                    sourceStats.add(sourceStat);
-                }
-                stats.put("by_source", sourceStats);
-            }
-            
-            // Success rates by source
-            String successRateSql = "SELECT traffic_source, " +
-                                  "COUNT(*) as total_requests, " +
-                                  "COUNT(CASE WHEN status_code IS NOT NULL THEN 1 END) as completed_requests, " +
-                                  "COUNT(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 END) as success_requests, " +
-                                  "COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_requests " +
-                                  "FROM proxy_traffic GROUP BY traffic_source ORDER BY total_requests DESC";
-            
-            try (PreparedStatement stmt = conn.prepareStatement(successRateSql)) {
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> successRateStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> rateStat = new HashMap<>();
-                    long totalRequests = rs.getLong("total_requests");
-                    long completedRequests = rs.getLong("completed_requests");
-                    long successRequests = rs.getLong("success_requests");
-                    long errorRequests = rs.getLong("error_requests");
-                    
-                    rateStat.put("source", rs.getString("traffic_source"));
-                    rateStat.put("total_requests", totalRequests);
-                    rateStat.put("completed_requests", completedRequests);
-                    rateStat.put("success_requests", successRequests);
-                    rateStat.put("error_requests", errorRequests);
-                    
-                    // Calculate percentages
-                    if (totalRequests > 0) {
-                        rateStat.put("completion_rate", Math.round((completedRequests * 100.0) / totalRequests));
-                    } else {
-                        rateStat.put("completion_rate", 0);
-                    }
-                    
-                    if (completedRequests > 0) {
-                        rateStat.put("success_rate", Math.round((successRequests * 100.0) / completedRequests));
-                        rateStat.put("error_rate", Math.round((errorRequests * 100.0) / completedRequests));
-                    } else {
-                        rateStat.put("success_rate", 0);
-                        rateStat.put("error_rate", 0);
-                    }
-                    
-                    successRateStats.add(rateStat);
-                }
-                stats.put("success_rates_by_source", successRateStats);
-            }
-            
-            // Recent activity by source (last 24 hours)
-            String recentSql = "SELECT traffic_source, COUNT(*) as recent_count " +
-                             "FROM proxy_traffic WHERE timestamp > datetime('now', '-24 hours') " +
-                             "GROUP BY traffic_source ORDER BY recent_count DESC";
-            
-            try (PreparedStatement stmt = conn.prepareStatement(recentSql)) {
-                ResultSet rs = stmt.executeQuery();
-                List<Map<String, Object>> recentStats = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> recentStat = new HashMap<>();
-                    recentStat.put("source", rs.getString("traffic_source"));
-                    recentStat.put("recent_count", rs.getLong("recent_count"));
-                    recentStats.add(recentStat);
-                }
-                stats.put("recent_activity_by_source", recentStats);
-            }
-            
-            // Overall summary
-            String totalSql = "SELECT COUNT(*) as total_records FROM proxy_traffic";
-            try (PreparedStatement stmt = conn.prepareStatement(totalSql)) {
-                ResultSet rs = stmt.executeQuery();
-                if (rs.next()) {
-                    stats.put("total_records", rs.getLong("total_records"));
-                }
-            }
-            
-        } catch (SQLException e) {
-            logger.error("Failed to get traffic statistics by source", e);
-        }
-        
-        return stats;
+        return statsQueries.getTrafficStatsBySource();
     }
     
     /**
@@ -3455,175 +2816,11 @@ public class DatabaseService {
      * @return Timeline data grouped by time intervals
      */
     public List<Map<String, Object>> getTrafficTimeline(Map<String, String> searchParams, String interval) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        // Since we need to parse response headers to get actual request dates,
-        // we'll fetch the data and process it in Java rather than SQL
-        Map<String, Map<String, Long>> timelineMap = new HashMap<>();
-        
-        try {
-            // Build WHERE clause for initial filtering
-            StringBuilder whereClause = new StringBuilder("WHERE 1=1");
-            List<Object> parameters = new ArrayList<>();
-            
-            // Handle host filtering (single or multiple)
-            addHostFiltering(whereClause, parameters, searchParams, false);
-            if (searchParams.containsKey("method")) {
-                whereClause.append(" AND method = ?");
-                parameters.add(searchParams.get("method"));
-            }
-            if (searchParams.containsKey("session_tag")) {
-                whereClause.append(" AND session_tag = ?");
-                parameters.add(searchParams.get("session_tag"));
-            }
-            // Note: start_time/end_time filtering will be done after parsing response headers
-            
-            String sql = "SELECT id, status_code, response_headers " +
-                        "FROM proxy_traffic " + whereClause + 
-                        " AND response_headers IS NOT NULL";
-            
-            try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-                for (int i = 0; i < parameters.size(); i++) {
-                    stmt.setObject(i + 1, parameters.get(i));
-                }
-                
-                ResultSet rs = stmt.executeQuery();
-                while (rs.next()) {
-                    String responseHeaders = rs.getString("response_headers");
-                    int statusCode = rs.getInt("status_code");
-                    
-                    // Extract Date header from response headers
-                    String actualRequestDate = extractDateFromHeaders(responseHeaders);
-                    if (actualRequestDate != null) {
-                        // Apply time range filtering if specified
-                        if (searchParams.containsKey("start_time") || searchParams.containsKey("end_time")) {
-                            try {
-                                java.time.LocalDateTime requestDateTime = parseHttpDate(actualRequestDate);
-                                if (requestDateTime != null) {
-                                    if (searchParams.containsKey("start_time")) {
-                                        java.time.LocalDateTime startTime = java.time.LocalDateTime.parse(searchParams.get("start_time").replace("T", " "), 
-                                            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-                                        if (requestDateTime.isBefore(startTime)) continue;
-                                    }
-                                    if (searchParams.containsKey("end_time")) {
-                                        java.time.LocalDateTime endTime = java.time.LocalDateTime.parse(searchParams.get("end_time").replace("T", " "), 
-                                            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-                                        if (requestDateTime.isAfter(endTime)) continue;
-                                    }
-                                }
-                            } catch (Exception e) {
-                                logger.debug("Failed to parse date for filtering: {}", actualRequestDate);
-                                continue;
-                            }
-                        }
-                        
-                        String timePeriod = formatDateForInterval(actualRequestDate, interval);
-                        if (timePeriod != null) {
-                            timelineMap.computeIfAbsent(timePeriod, k -> {
-                                Map<String, Long> counts = new HashMap<>();
-                                counts.put("total", 0L);
-                                counts.put("success", 0L);
-                                counts.put("error", 0L);
-                                return counts;
-                            });
-                            
-                            Map<String, Long> counts = timelineMap.get(timePeriod);
-                            counts.put("total", counts.get("total") + 1);
-                            
-                            if (statusCode >= 200 && statusCode < 300) {
-                                counts.put("success", counts.get("success") + 1);
-                            } else if (statusCode >= 400) {
-                                counts.put("error", counts.get("error") + 1);
-                            }
-                        }
-                    }
-                }
-            }
-            
-        } catch (SQLException e) {
-            logger.error("Failed to get traffic timeline", e);
-        }
-        
-        // Convert map to sorted list
-        List<Map<String, Object>> timeline = new ArrayList<>();
-        timelineMap.entrySet().stream()
-            .sorted(Map.Entry.comparingByKey())
-            .forEach(entry -> {
-                Map<String, Object> timePoint = new HashMap<>();
-                timePoint.put("time_period", entry.getKey());
-                timePoint.put("total_count", entry.getValue().get("total"));
-                timePoint.put("success_count", entry.getValue().get("success"));
-                timePoint.put("error_count", entry.getValue().get("error"));
-                timeline.add(timePoint);
-            });
-        
-        return timeline;
+        return statsQueries.getTrafficTimeline(searchParams, interval);
     }
     
-    /**
-     * Extracts the Date header from HTTP response headers.
-     */
-    private String extractDateFromHeaders(String responseHeaders) {
-        if (responseHeaders == null || responseHeaders.isEmpty()) {
-            return null;
-        }
-        
-        // Remove array brackets if present
-        String headers = responseHeaders;
-        if (headers.startsWith("[") && headers.endsWith("]")) {
-            headers = headers.substring(1, headers.length() - 1);
-        }
-        
-        // Look for Date: header using regex to handle the comma-separated format properly
-        java.util.regex.Pattern datePattern = java.util.regex.Pattern.compile("Date:\\s*([^,]+(?:,\\s*\\d{2}\\s+\\w{3}\\s+\\d{4}\\s+[^,]+GMT))", java.util.regex.Pattern.CASE_INSENSITIVE);
-        java.util.regex.Matcher matcher = datePattern.matcher(headers);
-        if (matcher.find()) {
-            return matcher.group(1).trim();
-        }
-        
-        return null;
-    }
     
-    /**
-     * Parses HTTP date format to LocalDateTime.
-     */
-    private java.time.LocalDateTime parseHttpDate(String httpDate) {
-        try {
-            // HTTP dates are in GMT/UTC format like "Fri, 30 May 2025 19:32:36 GMT"
-            java.time.format.DateTimeFormatter formatter = java.time.format.DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.ENGLISH);
-            java.time.ZonedDateTime zonedDateTime = java.time.ZonedDateTime.parse(httpDate, formatter);
-            return zonedDateTime.toLocalDateTime();
-        } catch (Exception e) {
-            logger.debug("Failed to parse HTTP date: {}", httpDate);
-            return null;
-        }
-    }
     
-    /**
-     * Formats a date string according to the specified interval.
-     */
-    private String formatDateForInterval(String httpDate, String interval) {
-        try {
-            java.time.LocalDateTime dateTime = parseHttpDate(httpDate);
-            if (dateTime == null) return null;
-            
-            switch (interval.toLowerCase()) {
-                case "minute":
-                    return dateTime.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
-                case "hour":
-                    return dateTime.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH"));
-                case "day":
-                    return dateTime.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd"));
-                default:
-                    return dateTime.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH"));
-            }
-        } catch (Exception e) {
-            logger.debug("Failed to format date for interval: {}", httpDate);
-            return null;
-        }
-    }
     
     /**
      * Gets traffic data formatted for HAR export.
@@ -3679,7 +2876,8 @@ public class DatabaseService {
                 parameters.add(Integer.parseInt(searchParams.get("limit")));
             }
             
-            try (PreparedStatement stmt = getConnection().prepareStatement(sql.toString())) {
+            try (ReadLease lease = new ReadLease();
+                 PreparedStatement stmt = lease.conn.prepareStatement(sql.toString())) {
                 for (int i = 0; i < parameters.size(); i++) {
                     stmt.setObject(i + 1, parameters.get(i));
                 }
@@ -3717,296 +2915,9 @@ public class DatabaseService {
      * @return Number of records imported (not including duplicates)
      */
     public int importExistingProxyHistory(burp.api.montoya.MontoyaApi api, String sessionTag) {
-        if (shutdown.get() || connection == null) {
-            logger.warn("Cannot import proxy history - database not available");
-            return 0;
-        }
-
-        logger.info("Starting COMPREHENSIVE MULTI-PASS import of existing proxy history...");
-        
-        // OPTIMIZED STRATEGY: Faster startup with smarter import
-        // Reduced passes and shorter delays for better performance on large datasets
-        
-        java.util.Set<String> seenContentHashes = new java.util.HashSet<>();
-        int totalImported = 0;
-        int totalErrors = 0;
-        int pass = 1;
-        
-        try {
-            // OPTIMIZED MULTI-PASS IMPORT (reduced for faster startup)
-            while (pass <= 3) { // Reduced from 5 to 3 passes
-                logger.info("📋 IMPORT PASS {}/3: Calling api.proxy().history()...", pass);
-                
-                java.util.List<burp.api.montoya.proxy.ProxyHttpRequestResponse> proxyHistory = api.proxy().history();
-                logger.info("📋 Pass {} returned {} proxy history items", pass, proxyHistory.size());
-                
-                if (proxyHistory.isEmpty()) {
-                    if (pass == 1) {
-                        logger.error("NO PROXY HISTORY ACCESSIBLE on first pass - This indicates:");
-                        logger.error("   1. Burp API buffer limitations (older history not accessible)");
-                        logger.error("   2. Scope filtering excluding all historical data");
-                        logger.error("   3. Project state issue preventing API access");
-                        logger.error("   4. Extension loaded before proxy history populated API buffer");
-                        logger.error("RECOMMENDATION: Check Burp's Proxy > HTTP History tab to verify data exists");
-                        return 0;
-                    } else {
-                        logger.info("Pass {} returned no new data - import may be complete", pass);
-                        break;
-                    }
-                }
-                
-                // Process this pass's data with batching for better performance
-                int passImported = 0;
-                int passDuplicates = 0;
-                int passErrors = 0;
-                
-                // Batch processing for large datasets
-                List<Map<String, Object>> batchBuffer = new ArrayList<>();
-                final int BATCH_SIZE = 100; // Process in batches of 100
-                
-                // Check for oldest and newest timestamps in this batch
-                long oldestTimestamp = Long.MAX_VALUE;
-                long newestTimestamp = 0;
-                
-                for (burp.api.montoya.proxy.ProxyHttpRequestResponse item : proxyHistory) {
-                    try {
-                        // Extract request data for deduplication
-                        burp.api.montoya.http.message.requests.HttpRequest request = item.finalRequest();
-                        burp.api.montoya.http.message.responses.HttpResponse response = item.originalResponse();
-                        
-                        String method = request.method();
-                        String url = request.url();
-                        String host = request.httpService().host();
-                        String requestHeaders = request.headers().toString();
-                        String requestBody = request.bodyToString();
-                        
-                        // Extract response data (if available)
-                        String responseHeaders = null;
-                        String responseBody = null;
-                        Integer statusCode = null;
-                        
-                        if (response != null) {
-                            statusCode = (int) response.statusCode();
-                            responseHeaders = response.headers().toString();
-                            responseBody = response.bodyToString();
-                        }
-                        
-                        // Generate content hash for deduplication across passes
-                        String contentHash = generateContentHash(method, url, requestHeaders, requestBody, responseHeaders, responseBody);
-                        
-                        if (seenContentHashes.contains(contentHash)) {
-                            passDuplicates++;
-                            continue; // Skip duplicate from previous pass
-                        }
-                        seenContentHashes.add(contentHash);
-                        
-                        // Track timestamp range for this pass
-                        // Note: Burp doesn't expose request timestamp directly, so we use current time
-                        // This is a limitation of Burp's API
-                        long currentTime = System.currentTimeMillis();
-                        oldestTimestamp = Math.min(oldestTimestamp, currentTime);
-                        newestTimestamp = Math.max(newestTimestamp, currentTime);
-                        
-                        // Add to batch buffer instead of immediate storage
-                        Map<String, Object> record = new HashMap<>();
-                        record.put("method", method);
-                        record.put("url", url);
-                        record.put("host", host);
-                        record.put("requestHeaders", requestHeaders);
-                        record.put("requestBody", requestBody);
-                        record.put("responseHeaders", responseHeaders);
-                        record.put("responseBody", responseBody);
-                        record.put("statusCode", statusCode);
-                        record.put("sessionTag", sessionTag + "_imported_pass" + pass);
-                        
-                        batchBuffer.add(record);
-                        
-                        // Process batch when full
-                        if (batchBuffer.size() >= BATCH_SIZE) {
-                            int batchImported = processBatch(batchBuffer, TrafficSource.IMPORTED);
-                            passImported += batchImported;
-                            totalImported += batchImported;
-                            batchBuffer.clear();
-                            
-                            if (totalImported % 500 == 0) {
-                                logger.info("📥 Imported {} total records across {} passes...", totalImported, pass);
-                            }
-                        }
-                        
-                    } catch (Exception e) {
-                        passErrors++;
-                        totalErrors++;
-                        if (totalErrors <= 10) {
-                            logger.warn("Error importing proxy history item in pass {}: {}", pass, e.getMessage());
-                        }
-                    }
-                }
-                
-                // Process remaining batch records
-                if (!batchBuffer.isEmpty()) {
-                    int finalBatchImported = processBatch(batchBuffer, TrafficSource.IMPORTED);
-                    passImported += finalBatchImported;
-                    totalImported += finalBatchImported;
-                    batchBuffer.clear();
-                }
-                
-                logger.info("📋 Pass {} completed: {} new records, {} duplicates, {} errors", 
-                           pass, passImported, passDuplicates, passErrors);
-                
-                // If we got very few new records on this pass, the API buffer may be exhausted
-                if (passImported < 10 && pass > 1) {
-                    logger.info("Low new record count on pass {} - API buffer likely exhausted", pass);
-                    break;
-                }
-                
-                // Optimized delays for faster startup (reduced from progressive 10s, 20s, 30s)
-                if (pass < 3) {
-                    int delaySeconds = pass == 1 ? 3 : 5; // Fast delays: 3s, 5s
-                    logger.info("Waiting {} seconds before pass {}...", delaySeconds, pass + 1);
-                    Thread.sleep(delaySeconds * 1000);
-                }
-                
-                pass++;
-            }
-            
-            // Final assessment
-            logger.info("MULTI-PASS IMPORT SUMMARY:");
-            logger.info("   Total passes attempted: {}", pass - 1);
-            logger.info("   📥 Total records imported: {}", totalImported);
-            logger.info("   Total duplicates skipped: {}", seenContentHashes.size() - totalImported);
-            logger.info("   Total errors: {}", totalErrors);
-            
-            if (totalImported < 1000) {
-                logger.warn("LOW TOTAL IMPORT COUNT: {} - This suggests Burp API limitations", totalImported);
-                logger.warn("   Older data you see in Burp's UI may not be accessible via api.proxy().history()");
-                logger.warn("   This is a known limitation of Burp's proxy history API buffer");
-            } else {
-                logger.info("Successfully imported substantial proxy history: {} records", totalImported);
-            }
-            
-            // Log the import operation
-            try {
-                String logSql = "INSERT INTO deduplication_log " +
-                              "(operation_type, records_processed, duplicates_found, duplicates_removed, session_tag) " +
-                              "VALUES (?, ?, ?, ?, ?)";
-                
-                // Isolate the INSERT on a leased write connection (see storeRequest / #37).
-                try (WriteLease lease = new WriteLease();
-                     PreparedStatement logStmt = lease.conn.prepareStatement(logSql)) {
-                    logStmt.setString(1, "PROXY_HISTORY_MULTIPASS_IMPORT");
-                    logStmt.setInt(2, seenContentHashes.size());
-                    logStmt.setInt(3, seenContentHashes.size() - totalImported);
-                    logStmt.setInt(4, 0); // We skip duplicates, don't remove them
-                    logStmt.setString(5, sessionTag + "_imported_multipass");
-                    logStmt.executeUpdate();
-                }
-            } catch (SQLException e) {
-                logger.debug("Failed to log import operation", e);
-            }
-            
-            return totalImported;
-            
-        } catch (Exception e) {
-            logger.error("Failed to import existing proxy history", e);
-            return 0;
-        }
+        return historyImporter.importExistingProxyHistory(api, sessionTag);
     }
     
-    /**
-     * Processes a batch of proxy records for efficient database insertion.
-     * 
-     * @param batch List of proxy records to process
-     * @param source Traffic source for the records
-     * @return Number of records successfully imported
-     */
-    private int processBatch(List<Map<String, Object>> batch, TrafficSource source) {
-        if (batch.isEmpty()) {
-            return 0;
-        }
-        
-        int imported = 0;
-        // Isolate the batch INSERT on a leased write connection. The lease closes
-        // (returning a pooled connection, or releasing the degraded-mode lock)
-        // without ever physically closing the shared connection. (#37)
-        try (WriteLease lease = new WriteLease()) {
-            Connection conn = lease.conn;
-            // Use prepared statement for batch insert
-            String sql = "INSERT INTO proxy_traffic (method, url, host, headers, body, " +
-                        "response_headers, response_body, status_code, session_tag, traffic_source, " +
-                        "timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
-            try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-                for (Map<String, Object> record : batch) {
-                    stmt.setString(1, (String) record.get("method"));
-                    stmt.setString(2, (String) record.get("url"));
-                    stmt.setString(3, (String) record.get("host"));
-                    stmt.setString(4, (String) record.get("requestHeaders"));
-                    stmt.setString(5, (String) record.get("requestBody"));
-                    stmt.setString(6, (String) record.get("responseHeaders"));
-                    stmt.setString(7, (String) record.get("responseBody"));
-                    stmt.setObject(8, record.get("statusCode"));
-                    stmt.setString(9, (String) record.get("sessionTag"));
-                    stmt.setString(10, source.toString());
-                    stmt.setTimestamp(11, new Timestamp(System.currentTimeMillis()));
-                    
-                    stmt.addBatch();
-                }
-                
-                int[] results = stmt.executeBatch();
-                for (int result : results) {
-                    if (result > 0) {
-                        imported++;
-                    }
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Error processing batch of {} records", batch.size(), e);
-        }
-
-        return imported;
-    }
-    
-    /**
-     * Gets orphaned requests (requests without responses) for debugging.
-     * 
-     * @param limit Maximum number of orphaned requests to return
-     * @return List of orphaned request records
-     */
-    public List<Map<String, Object>> getOrphanedRequests(int limit) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        List<Map<String, Object>> orphanedRequests = new ArrayList<>();
-        
-        String sql = "SELECT id, timestamp, method, url, host, session_tag " +
-                    "FROM proxy_traffic " +
-                    "WHERE status_code IS NULL " +
-                    "ORDER BY timestamp DESC " +
-                    "LIMIT ?";
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setInt(1, limit);
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> record = new HashMap<>();
-                    record.put("id", rs.getLong("id"));
-                    record.put("timestamp", rs.getTimestamp("timestamp"));
-                    record.put("method", rs.getString("method"));
-                    record.put("url", rs.getString("url"));
-                    record.put("host", rs.getString("host"));
-                    record.put("session_tag", rs.getString("session_tag"));
-                    orphanedRequests.add(record);
-                }
-            }
-            
-        } catch (SQLException e) {
-            logger.error("Failed to get orphaned requests", e);
-        }
-        
-        return orphanedRequests;
-    }
     
     /**
      * Cache for scope checking results to avoid repeated API calls.
@@ -4038,7 +2949,8 @@ public class DatabaseService {
     public Map<String, Object> getCachedScopeResult(String url) {
         String sql = "SELECT in_scope, last_checked FROM scope_cache WHERE url = ? AND last_checked > ?";
         
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setString(1, url);
             // Cache valid for 5 minutes
             stmt.setTimestamp(2, Timestamp.valueOf(LocalDateTime.now().minusMinutes(5)));
@@ -4095,152 +3007,12 @@ public class DatabaseService {
     }
     
     /**
-     * Generate a query plan analysis for performance optimization
-     */
-    public Map<String, Object> analyzeQueryPerformance(String query, Map<String, Object> params) {
-        if (shutdown.get() || connection == null) {
-            return new HashMap<>();
-        }
-        
-        Map<String, Object> analysis = new HashMap<>();
-        
-        try {
-            // Get EXPLAIN QUERY PLAN
-            String explainQuery = "EXPLAIN QUERY PLAN " + query;
-            
-            try (PreparedStatement stmt = getConnection().prepareStatement(explainQuery)) {
-                // Set parameters if provided
-                if (params != null) {
-                    int paramIndex = 1;
-                    for (Object param : params.values()) {
-                        stmt.setObject(paramIndex++, param);
-                    }
-                }
-                
-                List<Map<String, Object>> queryPlan = new ArrayList<>();
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        Map<String, Object> planStep = new HashMap<>();
-                        planStep.put("selectid", rs.getInt("selectid"));
-                        planStep.put("order", rs.getInt("order"));
-                        planStep.put("from", rs.getInt("from"));
-                        planStep.put("detail", rs.getString("detail"));
-                        queryPlan.add(planStep);
-                    }
-                }
-                
-                analysis.put("query_plan", queryPlan);
-                
-                // Analyze for potential performance issues
-                List<String> recommendations = new ArrayList<>();
-                for (Map<String, Object> step : queryPlan) {
-                    String detail = (String) step.get("detail");
-                    if (detail.contains("SCAN TABLE")) {
-                        recommendations.add("Consider adding an index to avoid table scan: " + detail);
-                    }
-                    if (detail.contains("TEMP B-TREE")) {
-                        recommendations.add("Query requires temporary sorting, consider index optimization: " + detail);
-                    }
-                    if (detail.contains("USING INDEX")) {
-                        recommendations.add("Using index efficiently: " + detail);
-                    }
-                }
-                
-                analysis.put("recommendations", recommendations);
-                analysis.put("timestamp", System.currentTimeMillis());
-                
-            }
-            
-        } catch (SQLException e) {
-            logger.error("Failed to analyze query performance", e);
-            analysis.put("error", e.getMessage());
-        }
-        
-        return analysis;
-    }
-    
-    /**
      * Get comprehensive database performance metrics
      */
     public Map<String, Object> getDatabasePerformanceMetrics() {
-        if (shutdown.get() || connection == null) {
-            return new HashMap<>();
-        }
-        
-        Map<String, Object> metrics = new HashMap<>();
-        
-        try (Statement stmt = getConnection().createStatement()) {
-            // Basic database info
-            Map<String, Object> dbInfo = new HashMap<>();
-            
-            try (ResultSet rs = stmt.executeQuery("PRAGMA database_list")) {
-                while (rs.next()) {
-                    dbInfo.put("name", rs.getString("name"));
-                    dbInfo.put("file", rs.getString("file"));
-                }
-            }
-            
-            // Page and cache statistics
-            Map<String, Object> cacheStats = new HashMap<>();
-            cacheStats.put("page_count", getPragmaValue(stmt, "PRAGMA page_count"));
-            cacheStats.put("freelist_count", getPragmaValue(stmt, "PRAGMA freelist_count"));
-            cacheStats.put("cache_size", getPragmaValue(stmt, "PRAGMA cache_size"));
-            cacheStats.put("cache_spill", getPragmaValue(stmt, "PRAGMA cache_spill"));
-            
-            // Index usage
-            Map<String, Object> indexStats = new HashMap<>();
-            try (ResultSet rs = stmt.executeQuery("SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")) {
-                List<Map<String, Object>> indexes = new ArrayList<>();
-                while (rs.next()) {
-                    Map<String, Object> index = new HashMap<>();
-                    index.put("name", rs.getString("name"));
-                    index.put("sql", rs.getString("sql"));
-                    indexes.add(index);
-                }
-                indexStats.put("indexes", indexes);
-                indexStats.put("count", indexes.size());
-            }
-            
-            // Table statistics
-            Map<String, Object> tableStats = new HashMap<>();
-            String[] tables = {"traffic_meta", "traffic_requests", "traffic_responses", "proxy_traffic"};
-            for (String table : tables) {
-                try (ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM " + table)) {
-                    if (rs.next()) {
-                        tableStats.put(table + "_count", rs.getInt(1));
-                    }
-                } catch (SQLException e) {
-                    tableStats.put(table + "_count", "N/A");
-                }
-            }
-            
-            metrics.put("database_info", dbInfo);
-            metrics.put("cache_statistics", cacheStats);
-            metrics.put("index_statistics", indexStats);
-            metrics.put("table_statistics", tableStats);
-            metrics.put("schema_version", schemaManager.getSchemaVersion(connection));
-            metrics.put("normalized_schema_available", schemaManager.isNormalizedSchemaAvailable(connection));
-            metrics.put("fts5_available", schemaManager.isFTS5SearchAvailable(connection));
-            metrics.put("collected_at", System.currentTimeMillis());
-            
-        } catch (SQLException e) {
-            logger.error("Failed to collect database performance metrics", e);
-            metrics.put("error", e.getMessage());
-        }
-        
-        return metrics;
+        return statsQueries.getDatabasePerformanceMetrics();
     }
     
-    private String getPragmaValue(Statement stmt, String pragma) {
-        try (ResultSet rs = stmt.executeQuery(pragma)) {
-            if (rs.next()) {
-                return rs.getString(1);
-            }
-        } catch (SQLException e) {
-            logger.debug("Failed to get pragma value for: {}", pragma);
-        }
-        return "unknown";
-    }
     
     //=================================================================================
     // Enhanced Metadata and Tagging Methods
@@ -4299,7 +3071,8 @@ public class DatabaseService {
     /** Whether the public id space holds a {@code proxy_traffic} row with this id. */
     public boolean proxyTrafficExists(long requestId) {
         String sql = "SELECT 1 FROM proxy_traffic WHERE id = ?";
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, requestId);
             try (ResultSet rs = stmt.executeQuery()) {
                 return rs.next();
@@ -4316,7 +3089,8 @@ public class DatabaseService {
      */
     private long findTrafficMetaIdByProxyId(long proxyTrafficId) throws SQLException {
         String sql = "SELECT id FROM traffic_meta WHERE proxy_traffic_id = ? ORDER BY id LIMIT 1";
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, proxyTrafficId);
             try (ResultSet rs = stmt.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : -1L;
@@ -4400,38 +3174,44 @@ public class DatabaseService {
     }
     
     /**
-     * Set replay lineage for a traffic record.
-     * 
-     * @param replayedRequestId The ID of the replayed request
-     * @param originalRequestId The ID of the original request it was replayed from
-     * @return true if update was successful
+     * Record that one captured request is a replay of another. Both ids are public
+     * {@code proxy_traffic} ids; the link is stored on the metadata row tied to the
+     * replay by {@code proxy_traffic_id}, never by positional id equality (#21).
+     *
+     * @param replayedRequestId proxy_traffic.id of the replay
+     * @param originalRequestId proxy_traffic.id it was replayed from
+     * @return true if the lineage was recorded
      */
     public boolean setReplayLineage(long replayedRequestId, long originalRequestId) {
-        String sql = "UPDATE traffic_meta SET replayed_from = ? WHERE id = ?";
+        // replayed_from is a foreign key to traffic_meta(id), so resolve the original
+        // through its link as well; both sides get a linked row if they lack one.
+        long originalMetaId = ensureTrafficMetaForProxyId(originalRequestId);
+        if (originalMetaId < 0 || ensureTrafficMetaForProxyId(replayedRequestId) < 0) {
+            logger.warn("Cannot record replay lineage {} -> {}: no such proxy_traffic row",
+                        originalRequestId, replayedRequestId);
+            return false;
+        }
+        String sql = "UPDATE traffic_meta SET replayed_from = ? WHERE proxy_traffic_id = ?";
 
         try (WriteLease lease = new WriteLease();
              PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
-            stmt.setLong(1, originalRequestId);
+            stmt.setLong(1, originalMetaId);
             stmt.setLong(2, replayedRequestId);
-            
-            int rowsUpdated = stmt.executeUpdate();
-            if (rowsUpdated > 0) {
+            boolean updated = stmt.executeUpdate() > 0;
+            if (updated) {
                 logger.debug("Set replay lineage: {} replayed from {}", replayedRequestId, originalRequestId);
-                return true;
-            } else {
-                logger.warn("No record found for replayed request ID: {}", replayedRequestId);
-                return false;
             }
+            return updated;
         } catch (SQLException e) {
             logger.error("Failed to set replay lineage for request ID {}: {}", replayedRequestId, e.getMessage());
             return false;
         }
     }
-    
+
     /**
      * Get all traffic records that were replayed from a specific original request.
      * 
-     * @param originalRequestId The original request ID
+     * @param originalRequestId The original request's public proxy_traffic.id
      * @return List of replayed traffic records
      */
     public List<Map<String, Object>> getReplayedFrom(long originalRequestId) {
@@ -4440,12 +3220,13 @@ public class DatabaseService {
                     "FROM traffic_meta tm " +
                     "LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id " +
                     "LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id " +
-                    "WHERE tm.replayed_from = ? " +
-                    "ORDER BY tm.timestamp DESC";
+                    "WHERE tm.replayed_from IN (SELECT o.id FROM traffic_meta o WHERE o.proxy_traffic_id = ?) " +
+                    "ORDER BY tm.timestamp DESC, tm.id DESC";
 
         List<Map<String, Object>> results = new ArrayList<>();
 
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, originalRequestId);
 
             try (ResultSet rs = stmt.executeQuery()) {
@@ -4492,130 +3273,9 @@ public class DatabaseService {
      * @return List of matching traffic records
      */
     public List<Map<String, Object>> searchRequestBodies(String searchQuery, int limit, int offset) {
-        // Check if request FTS is available
-        try {
-            if (!schemaManager.isRequestFTS5SearchAvailable(connection)) {
-                logger.warn("Request FTS5 not available, falling back to LIKE search");
-                return searchRequestBodiesLike(searchQuery, limit, offset);
-            }
-        } catch (SQLException e) {
-            logger.warn("Error checking request FTS5 availability, falling back to LIKE search: {}", e.getMessage());
-            return searchRequestBodiesLike(searchQuery, limit, offset);
-        }
-        
-        // Resolve each hit back to the public proxy_traffic.id space (#28) via the
-        // exact link recorded at capture time (schema v14). A NULL means the hit
-        // has no replayable counterpart (Repeater traffic, or a pre-v14 row whose
-        // content_hash mapping was ambiguous and left unlinked by the backfill).
-        String sql = "SELECT tm.*, tr.headers as request_headers, tr.body as request_body, " +
-                    "tres.status_code, tres.headers as response_headers, tres.body as response_body, " +
-                    "tm.proxy_traffic_id AS proxy_traffic_id " +
-                    "FROM request_index ri " +
-                    "JOIN traffic_meta tm ON ri.traffic_meta_id = tm.id " +
-                    "LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id " +
-                    "LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id " +
-                    "WHERE request_index MATCH ? " +
-                    "ORDER BY tm.timestamp DESC " +
-                    "LIMIT ? OFFSET ?";
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setString(1, searchQuery);
-            stmt.setInt(2, limit);
-            stmt.setInt(3, offset);
-
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> record = new HashMap<>();
-                    // `id` carries the public proxy_traffic.id so a hit can be
-                    // handed straight to /proxy/replay; `traffic_meta_id` keeps the
-                    // internal id visible, and `replayable` flags a hit that has no
-                    // proxy_traffic counterpart (reconstruct via /proxy/send) (#28).
-                    long resolvedId = rs.getLong("proxy_traffic_id");
-                    boolean replayable = !rs.wasNull();
-                    record.put("id", replayable ? resolvedId : null);
-                    record.put("traffic_meta_id", rs.getLong("id"));
-                    record.put("replayable", replayable);
-                    record.put("timestamp", rs.getTimestamp("timestamp"));
-                    record.put("method", rs.getString("method"));
-                    record.put("url", rs.getString("url"));
-                    record.put("host", rs.getString("host"));
-                    record.put("session_tag", rs.getString("session_tag"));
-                    record.put("tool_source", rs.getString("tool_source"));
-                    record.put("tags", rs.getString("tags"));
-                    record.put("comment", rs.getString("comment"));
-                    record.put("replayed_from", rs.getLong("replayed_from"));
-                    record.put("request_headers", rs.getString("request_headers"));
-                    record.put("request_body", rs.getString("request_body"));
-                    record.put("status_code", rs.getObject("status_code"));
-                    record.put("response_headers", rs.getString("response_headers"));
-                    record.put("response_body", rs.getString("response_body"));
-                    results.add(record);
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to search request bodies with FTS5: {}", e.getMessage());
-            return searchRequestBodiesLike(searchQuery, limit, offset);
-        }
-        
-        return results;
+        return bodySearch.searchRequestBodies(searchQuery, limit, offset);
     }
     
-    /**
-     * Fallback search for request bodies using LIKE.
-     */
-    private List<Map<String, Object>> searchRequestBodiesLike(String searchQuery, int limit, int offset) {
-        // Same public-id resolution as the FTS path (#28).
-        String sql = "SELECT tm.*, tr.headers as request_headers, tr.body as request_body, " +
-                    "tres.status_code, tres.headers as response_headers, tres.body as response_body, " +
-                    "tm.proxy_traffic_id AS proxy_traffic_id " +
-                    "FROM traffic_meta tm " +
-                    "LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id " +
-                    "LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id " +
-                    "WHERE tr.body LIKE ? " +
-                    "ORDER BY tm.timestamp DESC " +
-                    "LIMIT ? OFFSET ?";
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setString(1, "%" + searchQuery + "%");
-            stmt.setInt(2, limit);
-            stmt.setInt(3, offset);
-
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> record = new HashMap<>();
-                    // Same public-id resolution as the FTS path (#28).
-                    long resolvedId = rs.getLong("proxy_traffic_id");
-                    boolean replayable = !rs.wasNull();
-                    record.put("id", replayable ? resolvedId : null);
-                    record.put("traffic_meta_id", rs.getLong("id"));
-                    record.put("replayable", replayable);
-                    record.put("timestamp", rs.getTimestamp("timestamp"));
-                    record.put("method", rs.getString("method"));
-                    record.put("url", rs.getString("url"));
-                    record.put("host", rs.getString("host"));
-                    record.put("session_tag", rs.getString("session_tag"));
-                    record.put("tool_source", rs.getString("tool_source"));
-                    record.put("tags", rs.getString("tags"));
-                    record.put("comment", rs.getString("comment"));
-                    record.put("replayed_from", rs.getLong("replayed_from"));
-                    record.put("request_headers", rs.getString("request_headers"));
-                    record.put("request_body", rs.getString("request_body"));
-                    record.put("status_code", rs.getObject("status_code"));
-                    record.put("response_headers", rs.getString("response_headers"));
-                    record.put("response_body", rs.getString("response_body"));
-                    results.add(record);
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to search request bodies with LIKE: {}", e.getMessage());
-        }
-
-        return results;
-    }
 
     /**
      * Search response bodies (and response headers) using FTS5 if available.
@@ -4633,111 +3293,10 @@ public class DatabaseService {
      * @return List of matching traffic records
      */
     public List<Map<String, Object>> searchResponseBodies(String searchQuery, int limit, int offset) {
-        // Check if response FTS is available (response_index).
-        try {
-            if (!schemaManager.isFTS5SearchAvailable(connection)) {
-                logger.warn("Response FTS5 not available, falling back to LIKE search");
-                return searchResponseBodiesLike(searchQuery, limit, offset);
-            }
-        } catch (SQLException e) {
-            logger.warn("Error checking response FTS5 availability, falling back to LIKE search: {}", e.getMessage());
-            return searchResponseBodiesLike(searchQuery, limit, offset);
-        }
-
-        String sql = "SELECT tm.*, tr.headers as request_headers, tr.body as request_body, " +
-                    "tres.status_code, tres.headers as response_headers, tres.body as response_body, " +
-                    "tm.proxy_traffic_id AS proxy_traffic_id " +
-                    "FROM response_index ridx " +
-                    "JOIN traffic_meta tm ON ridx.traffic_meta_id = tm.id " +
-                    "LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id " +
-                    "LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id " +
-                    "WHERE response_index MATCH ? " +
-                    "ORDER BY tm.timestamp DESC " +
-                    "LIMIT ? OFFSET ?";
-
-        List<Map<String, Object>> results = new ArrayList<>();
-
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setString(1, searchQuery);
-            stmt.setInt(2, limit);
-            stmt.setInt(3, offset);
-
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    results.add(mapBodySearchRow(rs));
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to search response bodies with FTS5: {}", e.getMessage());
-            return searchResponseBodiesLike(searchQuery, limit, offset);
-        }
-
-        return results;
+        return bodySearch.searchResponseBodies(searchQuery, limit, offset);
     }
 
-    /**
-     * Fallback search for response bodies using LIKE.
-     */
-    private List<Map<String, Object>> searchResponseBodiesLike(String searchQuery, int limit, int offset) {
-        String sql = "SELECT tm.*, tr.headers as request_headers, tr.body as request_body, " +
-                    "tres.status_code, tres.headers as response_headers, tres.body as response_body, " +
-                    "tm.proxy_traffic_id AS proxy_traffic_id " +
-                    "FROM traffic_meta tm " +
-                    "LEFT JOIN traffic_requests tr ON tm.id = tr.traffic_meta_id " +
-                    "LEFT JOIN traffic_responses tres ON tm.id = tres.traffic_meta_id " +
-                    "WHERE tres.body LIKE ? " +
-                    "ORDER BY tm.timestamp DESC " +
-                    "LIMIT ? OFFSET ?";
 
-        List<Map<String, Object>> results = new ArrayList<>();
-
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setString(1, "%" + searchQuery + "%");
-            stmt.setInt(2, limit);
-            stmt.setInt(3, offset);
-
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    results.add(mapBodySearchRow(rs));
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to search response bodies with LIKE: {}", e.getMessage());
-        }
-
-        return results;
-    }
-
-    /**
-     * Build the result record shared by the request/response body search paths,
-     * resolving each hit back to the public {@code proxy_traffic.id} space (#28).
-     * A NULL {@code proxy_traffic_id} means the hit has no replayable counterpart
-     * (Repeater traffic, or a pre-v14 row the backfill left unlinked); {@code id}
-     * is then null and callers reconstruct via {@code /proxy/send}.
-     */
-    private Map<String, Object> mapBodySearchRow(ResultSet rs) throws SQLException {
-        Map<String, Object> record = new HashMap<>();
-        long resolvedId = rs.getLong("proxy_traffic_id");
-        boolean replayable = !rs.wasNull();
-        record.put("id", replayable ? resolvedId : null);
-        record.put("traffic_meta_id", rs.getLong("id"));
-        record.put("replayable", replayable);
-        record.put("timestamp", rs.getTimestamp("timestamp"));
-        record.put("method", rs.getString("method"));
-        record.put("url", rs.getString("url"));
-        record.put("host", rs.getString("host"));
-        record.put("session_tag", rs.getString("session_tag"));
-        record.put("tool_source", rs.getString("tool_source"));
-        record.put("tags", rs.getString("tags"));
-        record.put("comment", rs.getString("comment"));
-        record.put("replayed_from", rs.getLong("replayed_from"));
-        record.put("request_headers", rs.getString("request_headers"));
-        record.put("request_body", rs.getString("request_body"));
-        record.put("status_code", rs.getObject("status_code"));
-        record.put("response_headers", rs.getString("response_headers"));
-        record.put("response_body", rs.getString("response_body"));
-        return record;
-    }
 
     /**
      * Save a query preset for later reuse.
@@ -4749,85 +3308,7 @@ public class DatabaseService {
      * @return The ID of the saved query, or -1 if failed
      */
     public long saveQuery(String name, String description, String queryParamsJson, String sessionTag) {
-        logger.info("Attempting to save query: name='{}', description='{}', sessionTag='{}'", name, description, sessionTag);
-        
-        // Add timestamp to make name unique for test queries
-        if (name.startsWith("test_")) {
-            name = name + "_" + System.currentTimeMillis() + "_" + (int)(Math.random() * 10000);
-        }
-        
-        // Check schema availability like listSavedQueries does
-        try {
-            boolean available = schemaManager.isSavedQueriesAvailable(connection);
-            logger.info("Schema check result: saved_queries available = {}", available);
-            if (!available) {
-                logger.error("Saved queries feature not available - but table exists!");
-                // Continue anyway since we know table exists
-            }
-        } catch (SQLException e) {
-            logger.error("Schema availability check failed: {}", e.getMessage(), e);
-            // Continue anyway
-        }
-        
-        String sql = "INSERT INTO saved_queries (name, description, query_params, session_tag) VALUES (?, ?, ?, ?)";
-        
-        logger.info("About to execute SQL: {} with name='{}', description='{}', queryParamsJson='{}', sessionTag='{}'", 
-                   sql, name, description, queryParamsJson, sessionTag);
-        
-        // Isolate INSERT + last_insert_rowid() on a leased write connection so the
-        // id read is this insert's own and no shared autocommit state is mutated
-        // (see storeRequest / #37). A pooled write connection is already in
-        // autocommit mode; the explicit set keeps the degraded-fallback path
-        // (shared connection) in the same mode this method has always assumed.
-        try {
-            try (WriteLease lease = new WriteLease()) {
-                Connection conn = lease.conn;
-                conn.setAutoCommit(true);
-
-                // First insert the record
-                try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-                    stmt.setString(1, name);
-                    stmt.setString(2, description);
-                    stmt.setString(3, queryParamsJson);
-                    stmt.setString(4, sessionTag);
-
-                    logger.info("Executing prepared statement...");
-
-                    int rowsInserted = stmt.executeUpdate();
-                    logger.info("Rows inserted: {}", rowsInserted);
-
-                    if (rowsInserted > 0) {
-                        // Get the last inserted row ID using SQLite specific function
-                        try (PreparedStatement idStmt = conn.prepareStatement("SELECT last_insert_rowid()")) {
-                            try (ResultSet rs = idStmt.executeQuery()) {
-                                if (rs.next()) {
-                                    long queryId = rs.getLong(1);
-                                    logger.info("Saved query '{}' with ID: {}", name, queryId);
-                                    return queryId;
-                                }
-                            }
-                        }
-                    } else {
-                        logger.warn("No rows inserted for query '{}'", name);
-                    }
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to save query '{}': {} (SQL State: {}, Error Code: {})", 
-                        name, e.getMessage(), e.getSQLState(), e.getErrorCode());
-            logger.error("Full SQL Exception:", e);
-            // Check if it's a unique constraint violation
-            if (e.getMessage().contains("UNIQUE constraint failed")) {
-                logger.info("Query name '{}' already exists, trying with new timestamp", name);
-                // Try again with a more unique name
-                String newName = name + "_retry_" + System.currentTimeMillis();
-                return saveQuery(newName, description, queryParamsJson, sessionTag);
-            }
-        } catch (Exception e) {
-            logger.error("Unexpected error saving query '{}': {}", name, e.getMessage(), e);
-        }
-        
-        return -1;
+        return savedQueries.saveQuery(name, description, queryParamsJson, sessionTag);
     }
     
     /**
@@ -4837,39 +3318,7 @@ public class DatabaseService {
      * @return Map containing query details, or null if not found
      */
     public Map<String, Object> loadQuery(String name) {
-        try {
-            if (!schemaManager.isSavedQueriesAvailable(connection)) {
-                logger.warn("Saved queries feature not available in current schema version");
-                return null;
-            }
-        } catch (SQLException e) {
-            logger.warn("Error checking saved queries availability: {}", e.getMessage());
-            return null;
-        }
-        
-        String sql = "SELECT * FROM saved_queries WHERE name = ?";
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            stmt.setString(1, name);
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                if (rs.next()) {
-                    Map<String, Object> query = new HashMap<>();
-                    query.put("id", rs.getLong("id"));
-                    query.put("name", rs.getString("name"));
-                    query.put("description", rs.getString("description"));
-                    query.put("query_params", rs.getString("query_params"));
-                    query.put("created_at", rs.getTimestamp("created_at"));
-                    query.put("updated_at", rs.getTimestamp("updated_at"));
-                    query.put("session_tag", rs.getString("session_tag"));
-                    return query;
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to load query '{}': {}", name, e.getMessage());
-        }
-        
-        return null;
+        return savedQueries.loadQuery(name);
     }
     
     /**
@@ -4879,47 +3328,7 @@ public class DatabaseService {
      * @return List of saved queries
      */
     public List<Map<String, Object>> listSavedQueries(String sessionTag) {
-        try {
-            if (!schemaManager.isSavedQueriesAvailable(connection)) {
-                logger.warn("Saved queries feature not available in current schema version");
-                return new ArrayList<>();
-            }
-        } catch (SQLException e) {
-            logger.warn("Error checking saved queries availability: {}", e.getMessage());
-            return new ArrayList<>();
-        }
-        
-        String sql = "SELECT * FROM saved_queries";
-        if (sessionTag != null) {
-            sql += " WHERE session_tag = ?";
-        }
-        sql += " ORDER BY updated_at DESC";
-        
-        List<Map<String, Object>> queries = new ArrayList<>();
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-            if (sessionTag != null) {
-                stmt.setString(1, sessionTag);
-            }
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> query = new HashMap<>();
-                    query.put("id", rs.getLong("id"));
-                    query.put("name", rs.getString("name"));
-                    query.put("description", rs.getString("description"));
-                    query.put("query_params", rs.getString("query_params"));
-                    query.put("created_at", rs.getTimestamp("created_at"));
-                    query.put("updated_at", rs.getTimestamp("updated_at"));
-                    query.put("session_tag", rs.getString("session_tag"));
-                    queries.add(query);
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to list saved queries: {}", e.getMessage());
-        }
-        
-        return queries;
+        return savedQueries.listSavedQueries(sessionTag);
     }
     
     /**
@@ -4929,34 +3338,7 @@ public class DatabaseService {
      * @return true if deletion was successful
      */
     public boolean deleteSavedQuery(String name) {
-        try {
-            if (!schemaManager.isSavedQueriesAvailable(connection)) {
-                logger.warn("Saved queries feature not available in current schema version");
-                return false;
-            }
-        } catch (SQLException e) {
-            logger.warn("Error checking saved queries availability: {}", e.getMessage());
-            return false;
-        }
-        
-        String sql = "DELETE FROM saved_queries WHERE name = ?";
-
-        try (WriteLease lease = new WriteLease();
-             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
-            stmt.setString(1, name);
-
-            int rowsDeleted = stmt.executeUpdate();
-            if (rowsDeleted > 0) {
-                logger.info("Deleted saved query: {}", name);
-                return true;
-            } else {
-                logger.warn("No saved query found with name: {}", name);
-                return false;
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to delete saved query '{}': {}", name, e.getMessage());
-            return false;
-        }
+        return savedQueries.deleteSavedQuery(name);
     }
     
     /**
@@ -4981,7 +3363,8 @@ public class DatabaseService {
         
         List<Map<String, Object>> results = new ArrayList<>();
         
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             // Set parameters
             for (int i = 0; i < requestIds.size(); i++) {
                 stmt.setLong(i + 1, requestIds.get(i));
@@ -5080,7 +3463,8 @@ public class DatabaseService {
                     "headers AS request_headers, body AS request_body " +
                     "FROM proxy_traffic WHERE id = ?";
 
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, proxyTrafficId);
 
             try (ResultSet rs = stmt.executeQuery()) {
@@ -5122,7 +3506,8 @@ public class DatabaseService {
         String sql = "SELECT proxy_traffic_id FROM traffic_meta " +
                     "WHERE id = ? AND proxy_traffic_id IS NOT NULL";
 
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+        try (ReadLease lease = new ReadLease();
+             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
             stmt.setLong(1, trafficMetaId);
             try (ResultSet rs = stmt.executeQuery()) {
                 if (rs.next()) {
@@ -5140,504 +3525,6 @@ public class DatabaseService {
     }
     
     /**
-     * Get top hosts or URLs by frequency.
-     * 
-     * @param limit Number of results to return
-     * @param by Either "host" or "url"
-     * @param sessionTag Optional session tag filter
-     * @param startTime Optional start time filter
-     * @param endTime Optional end time filter
-     * @return List of top hosts/URLs with counts
-     */
-    public List<Map<String, Object>> getTopHosts(int limit, String by, String sessionTag, String startTime, String endTime) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        String column = "host".equals(by) ? "host" : "url";
-        
-        try {
-            String sql = "SELECT " + column + " AS value, COUNT(*) AS count FROM proxy_traffic " +
-                        "GROUP BY " + column + " ORDER BY count DESC LIMIT " + limit;
-            
-            try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        Map<String, Object> result = new HashMap<>();
-                        result.put("value", rs.getString("value"));
-                        result.put("count", rs.getLong("count"));
-                        results.add(result);
-                    }
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to get top hosts: {}", e.getMessage(), e);
-        }
-        
-        return results;
-    }
-    
-    /**
-     * Get histogram of request counts over time.
-     * 
-     * @param interval Time interval: "minute", "hour", or "day"
-     * @param sessionTag Optional session tag filter
-     * @param method Optional HTTP method filter
-     * @param statusCode Optional status code filter
-     * @param startTime Optional start time filter
-     * @param endTime Optional end time filter
-     * @return List of histogram buckets with counts
-     */
-    public List<Map<String, Object>> getHistogram(String interval, String sessionTag, String method, 
-                                                  String statusCode, String startTime, String endTime) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        
-        try {
-            // Determine SQL date format based on interval
-            String dateFormat;
-            switch (interval.toLowerCase()) {
-                case "minute":
-                    dateFormat = "%Y-%m-%dT%H:%M:00Z";
-                    break;
-                case "hour":
-                    dateFormat = "%Y-%m-%dT%H:00:00Z";
-                    break;
-                case "day":
-                    dateFormat = "%Y-%m-%dT00:00:00Z";
-                    break;
-                default:
-                    dateFormat = "%Y-%m-%dT%H:00:00Z"; // Default to hour
-                    break;
-            }
-            
-            String sql = "SELECT strftime('" + dateFormat + "', timestamp/1000, 'unixepoch') AS bucket, " +
-                        "COUNT(*) AS count FROM proxy_traffic " +
-                        "GROUP BY bucket ORDER BY bucket ASC";
-            
-            try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        Map<String, Object> result = new HashMap<>();
-                        result.put("bucket", rs.getString("bucket"));
-                        result.put("count", rs.getLong("count"));
-                        results.add(result);
-                    }
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to get histogram: {}", e.getMessage(), e);
-        }
-        
-        return results;
-    }
-    
-    /**
-     * Enhanced search with regex support.
-     * 
-     * @param searchParams Search parameters including regex patterns
-     * @return List of matching traffic records
-     */
-    public List<Map<String, Object>> searchTrafficWithRegex(Map<String, String> searchParams) {
-        if (shutdown.get() || connection == null) {
-            return new ArrayList<>();
-        }
-        
-        // Use enhanced search if regex parameters are present
-        boolean useRegex = Boolean.parseBoolean(searchParams.getOrDefault("use_regex", "false"));
-        if (!useRegex && !hasRegexParams(searchParams)) {
-            // Fallback to standard search
-            return searchTraffic(searchParams);
-        }
-        
-        StringBuilder sql = new StringBuilder("SELECT * FROM proxy_traffic WHERE 1=1");
-        List<Object> params = new ArrayList<>();
-        
-        // Determine case sensitivity
-        boolean caseInsensitive = Boolean.parseBoolean(searchParams.getOrDefault("case_insensitive", "false"));
-        
-        // Add regex filters
-        if (searchParams.containsKey("url_regex")) {
-            sql.append(" AND url REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("url_regex") : searchParams.get("url_regex"));
-        }
-        
-        if (searchParams.containsKey("method_regex")) {
-            sql.append(" AND method REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("method_regex") : searchParams.get("method_regex"));
-        }
-        
-        if (searchParams.containsKey("host_regex")) {
-            sql.append(" AND host REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("host_regex") : searchParams.get("host_regex"));
-        }
-        
-        if (searchParams.containsKey("headers_regex")) {
-            sql.append(" AND headers REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("headers_regex") : searchParams.get("headers_regex"));
-        }
-        
-        if (searchParams.containsKey("body_regex")) {
-            sql.append(" AND body REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("body_regex") : searchParams.get("body_regex"));
-        }
-        
-        if (searchParams.containsKey("response_headers_regex")) {
-            sql.append(" AND response_headers REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("response_headers_regex") : searchParams.get("response_headers_regex"));
-        }
-        
-        if (searchParams.containsKey("response_body_regex")) {
-            sql.append(" AND response_body REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("response_body_regex") : searchParams.get("response_body_regex"));
-        }
-        
-        if (searchParams.containsKey("session_tag_regex")) {
-            sql.append(" AND session_tag REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("session_tag_regex") : searchParams.get("session_tag_regex"));
-        }
-        
-        // Add standard filters (still supported alongside regex)
-        if (searchParams.containsKey("status_code")) {
-            sql.append(" AND status_code = ?");
-            params.add(Integer.parseInt(searchParams.get("status_code")));
-        }
-        
-        // Add time-range filters
-        if (searchParams.containsKey("start_time")) {
-            sql.append(" AND timestamp >= ?");
-            params.add(parseTimestamp(searchParams.get("start_time")));
-        }
-        
-        if (searchParams.containsKey("end_time")) {
-            sql.append(" AND timestamp <= ?");
-            params.add(parseTimestamp(searchParams.get("end_time")));
-        }
-        
-        // Add ordering and limits
-        sql.append(" ORDER BY timestamp DESC");
-        
-        if (searchParams.containsKey("limit")) {
-            sql.append(" LIMIT ?");
-            params.add(Integer.parseInt(searchParams.get("limit")));
-        }
-        
-        if (searchParams.containsKey("offset")) {
-            sql.append(" OFFSET ?");
-            params.add(Integer.parseInt(searchParams.get("offset")));
-        }
-        
-        List<Map<String, Object>> results = new ArrayList<>();
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql.toString())) {
-            for (int i = 0; i < params.size(); i++) {
-                stmt.setObject(i + 1, params.get(i));
-            }
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    Map<String, Object> record = new HashMap<>();
-                    record.put("id", rs.getLong("id"));
-                    record.put("timestamp", rs.getTimestamp("timestamp"));
-                    record.put("method", rs.getString("method"));
-                    record.put("url", rs.getString("url"));
-                    record.put("host", rs.getString("host"));
-                    record.put("headers", rs.getString("headers"));
-                    record.put("body", rs.getString("body"));
-                    record.put("status_code", rs.getObject("status_code"));
-                    record.put("response_headers", rs.getString("response_headers"));
-                    record.put("response_body", rs.getString("response_body"));
-                    record.put("session_tag", rs.getString("session_tag"));
-                    results.add(record);
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to search traffic with regex: {}", e.getMessage(), e);
-            // Fallback to standard search on regex error
-            logger.info("Falling back to standard search due to regex error");
-            return searchTraffic(searchParams);
-        }
-        
-        return results;
-    }
-    
-    /**
-     * Check if search parameters contain regex patterns.
-     */
-    private boolean hasRegexParams(Map<String, String> searchParams) {
-        return searchParams.containsKey("url_regex") || 
-               searchParams.containsKey("method_regex") ||
-               searchParams.containsKey("host_regex") ||
-               searchParams.containsKey("headers_regex") ||
-               searchParams.containsKey("body_regex") ||
-               searchParams.containsKey("response_headers_regex") ||
-               searchParams.containsKey("response_body_regex") ||
-               searchParams.containsKey("session_tag_regex");
-    }
-    
-    /**
-     * Get count for regex search queries.
-     */
-    public long getRegexSearchCount(Map<String, String> searchParams) {
-        if (shutdown.get() || connection == null) {
-            return 0;
-        }
-        
-        // Use standard count if no regex
-        boolean useRegex = Boolean.parseBoolean(searchParams.getOrDefault("use_regex", "false"));
-        if (!useRegex && !hasRegexParams(searchParams)) {
-            return getSearchCount(searchParams);
-        }
-        
-        StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM proxy_traffic WHERE 1=1");
-        List<Object> params = new ArrayList<>();
-        
-        boolean caseInsensitive = Boolean.parseBoolean(searchParams.getOrDefault("case_insensitive", "false"));
-        
-        // Add same regex filters as main search
-        if (searchParams.containsKey("url_regex")) {
-            sql.append(" AND url REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("url_regex") : searchParams.get("url_regex"));
-        }
-        
-        if (searchParams.containsKey("method_regex")) {
-            sql.append(" AND method REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("method_regex") : searchParams.get("method_regex"));
-        }
-        
-        if (searchParams.containsKey("host_regex")) {
-            sql.append(" AND host REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("host_regex") : searchParams.get("host_regex"));
-        }
-        
-        if (searchParams.containsKey("headers_regex")) {
-            sql.append(" AND headers REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("headers_regex") : searchParams.get("headers_regex"));
-        }
-        
-        if (searchParams.containsKey("body_regex")) {
-            sql.append(" AND body REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("body_regex") : searchParams.get("body_regex"));
-        }
-        
-        if (searchParams.containsKey("response_headers_regex")) {
-            sql.append(" AND response_headers REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("response_headers_regex") : searchParams.get("response_headers_regex"));
-        }
-        
-        if (searchParams.containsKey("response_body_regex")) {
-            sql.append(" AND response_body REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("response_body_regex") : searchParams.get("response_body_regex"));
-        }
-        
-        if (searchParams.containsKey("session_tag_regex")) {
-            sql.append(" AND session_tag REGEXP ?");
-            params.add(caseInsensitive ? "(?i)" + searchParams.get("session_tag_regex") : searchParams.get("session_tag_regex"));
-        }
-        
-        // Add standard filters
-        if (searchParams.containsKey("status_code")) {
-            sql.append(" AND status_code = ?");
-            params.add(Integer.parseInt(searchParams.get("status_code")));
-        }
-        
-        if (searchParams.containsKey("start_time")) {
-            sql.append(" AND timestamp >= ?");
-            params.add(parseTimestamp(searchParams.get("start_time")));
-        }
-        
-        if (searchParams.containsKey("end_time")) {
-            sql.append(" AND timestamp <= ?");
-            params.add(parseTimestamp(searchParams.get("end_time")));
-        }
-        
-        try (PreparedStatement stmt = getConnection().prepareStatement(sql.toString())) {
-            for (int i = 0; i < params.size(); i++) {
-                stmt.setObject(i + 1, params.get(i));
-            }
-            
-            try (ResultSet rs = stmt.executeQuery()) {
-                if (rs.next()) {
-                    return rs.getLong(1);
-                }
-            }
-        } catch (SQLException e) {
-            logger.error("Failed to get regex search count: {}", e.getMessage(), e);
-            return getSearchCount(searchParams);
-        }
-        
-        return 0;
-    }
-    
-    /**
-     * Bulk tagging operation.
-     * 
-     * @param requestIds List of request IDs to tag
-     * @param tags Comma-separated tags to add
-     * @return Number of records updated
-     */
-    public int bulkAddTags(List<Long> requestIds, String tags) {
-        if (shutdown.get() || connection == null || requestIds.isEmpty()) {
-            return 0;
-        }
-        
-        String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
-        String sql = "UPDATE proxy_traffic SET tags = CASE " +
-                    "WHEN tags IS NULL OR tags = '' THEN ? " +
-                    "ELSE tags || ',' || ? " +
-                    "END WHERE id IN (" + placeholders + ")";
-        
-        try (WriteLease lease = new WriteLease();
-             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
-            stmt.setString(1, tags);
-            stmt.setString(2, tags);
-
-            for (int i = 0; i < requestIds.size(); i++) {
-                stmt.setLong(i + 3, requestIds.get(i));
-            }
-
-            int updated = stmt.executeUpdate();
-            logger.info("Bulk tagged {} records with tags: {}", updated, tags);
-            return updated;
-            
-        } catch (SQLException e) {
-            logger.error("Failed to bulk add tags: {}", e.getMessage(), e);
-            return 0;
-        }
-    }
-    
-    /**
-     * Bulk commenting operation.
-     * 
-     * @param requestIds List of request IDs to comment
-     * @param comment Comment to add
-     * @return Number of records updated
-     */
-    public int bulkAddComments(List<Long> requestIds, String comment) {
-        if (shutdown.get() || connection == null || requestIds.isEmpty()) {
-            return 0;
-        }
-        
-        String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
-        String sql = "UPDATE proxy_traffic SET comment = CASE " +
-                    "WHEN comment IS NULL OR comment = '' THEN ? " +
-                    "ELSE comment || '\\n---\\n' || ? " +
-                    "END WHERE id IN (" + placeholders + ")";
-        
-        try (WriteLease lease = new WriteLease();
-             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
-            stmt.setString(1, comment);
-            stmt.setString(2, comment);
-
-            for (int i = 0; i < requestIds.size(); i++) {
-                stmt.setLong(i + 3, requestIds.get(i));
-            }
-
-            int updated = stmt.executeUpdate();
-            logger.info("Bulk commented {} records with comment: {}", updated, comment);
-            return updated;
-            
-        } catch (SQLException e) {
-            logger.error("Failed to bulk add comments: {}", e.getMessage(), e);
-            return 0;
-        }
-    }
-    
-    /**
-     * Remove tags from multiple records.
-     * 
-     * @param requestIds List of request IDs to update
-     * @param tagsToRemove Comma-separated tags to remove
-     * @return Number of records updated
-     */
-    public int bulkRemoveTags(List<Long> requestIds, String tagsToRemove) {
-        if (shutdown.get() || connection == null || requestIds.isEmpty()) {
-            return 0;
-        }
-        
-        String[] tagsArray = tagsToRemove.split(",");
-        String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
-        
-        StringBuilder sql = new StringBuilder("UPDATE proxy_traffic SET tags = ");
-        
-        // Build REPLACE chain for each tag to remove
-        sql.append("REPLACE(");
-        for (int i = 0; i < tagsArray.length; i++) {
-            if (i > 0) {
-                sql.append("REPLACE(");
-            }
-            sql.append("COALESCE(tags, '')");
-        }
-        
-        // Add the REPLACE operations
-        for (int i = 0; i < tagsArray.length; i++) {
-            sql.append(", ?, '')");
-            if (i < tagsArray.length - 1) {
-                sql.append(")");
-            }
-        }
-        
-        sql.append(" WHERE id IN (").append(placeholders).append(")");
-        
-        try (WriteLease lease = new WriteLease();
-             PreparedStatement stmt = lease.conn.prepareStatement(sql.toString())) {
-            int paramIndex = 1;
-
-            // Set tag parameters
-            for (String tag : tagsArray) {
-                stmt.setString(paramIndex++, tag.trim());
-            }
-            
-            // Set ID parameters
-            for (Long requestId : requestIds) {
-                stmt.setLong(paramIndex++, requestId);
-            }
-            
-            int updated = stmt.executeUpdate();
-            logger.info("Bulk removed tags '{}' from {} records", tagsToRemove, updated);
-            return updated;
-            
-        } catch (SQLException e) {
-            logger.error("Failed to bulk remove tags: {}", e.getMessage(), e);
-            return 0;
-        }
-    }
-    
-    /**
-     * Clear comments from multiple records.
-     * 
-     * @param requestIds List of request IDs to update
-     * @return Number of records updated
-     */
-    public int bulkClearComments(List<Long> requestIds) {
-        if (shutdown.get() || connection == null || requestIds.isEmpty()) {
-            return 0;
-        }
-        
-        String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
-        String sql = "UPDATE proxy_traffic SET comment = NULL WHERE id IN (" + placeholders + ")";
-
-        try (WriteLease lease = new WriteLease();
-             PreparedStatement stmt = lease.conn.prepareStatement(sql)) {
-            for (int i = 0; i < requestIds.size(); i++) {
-                stmt.setLong(i + 1, requestIds.get(i));
-            }
-
-            int updated = stmt.executeUpdate();
-            logger.info("Bulk cleared comments from {} records", updated);
-            return updated;
-            
-        } catch (SQLException e) {
-            logger.error("Failed to bulk clear comments: {}", e.getMessage(), e);
-            return 0;
-        }
-    }
-    
-    /**
      * Helper method to add host filtering to SQL queries.
      * Supports both single host and multiple hosts filtering.
      * 
@@ -5646,7 +3533,7 @@ public class DatabaseService {
      * @param searchParams The search parameters map
      * @param caseInsensitive Whether to use case-insensitive comparison
      */
-    private void addHostFiltering(StringBuilder sql, List<Object> params, 
+    void addHostFiltering(StringBuilder sql, List<Object> params, 
                                  Map<String, String> searchParams, boolean caseInsensitive) {
         addHostFiltering(sql, params, searchParams, caseInsensitive, "host");
     }
@@ -5660,7 +3547,7 @@ public class DatabaseService {
      * @param caseInsensitive Whether to use case-insensitive comparison
      * @param columnName The host column name (e.g., "host" or "tm.host")
      */
-    private void addHostFiltering(StringBuilder sql, List<Object> params, 
+    void addHostFiltering(StringBuilder sql, List<Object> params, 
                                  Map<String, String> searchParams, boolean caseInsensitive, String columnName) {
         if (searchParams.containsKey("host")) {
             String hostLikeOperator = caseInsensitive ? 
@@ -5686,41 +3573,13 @@ public class DatabaseService {
     }
     
     /**
-     * Helper method for Map<String, Object> parameter type.
-     */
-    private void addHostFilteringFromObjectMap(StringBuilder sql, List<Object> params, 
-                                              Map<String, Object> searchParams, boolean caseInsensitive, String columnName) {
-        if (searchParams.containsKey("host")) {
-            String hostLikeOperator = caseInsensitive ? 
-                " AND LOWER(" + columnName + ") LIKE LOWER(?)" : 
-                " AND " + columnName + " LIKE ?";
-            sql.append(hostLikeOperator);
-            params.add("%" + searchParams.get("host").toString() + "%");
-        } else if (searchParams.containsKey("hosts")) {
-            String[] hostList = searchParams.get("hosts").toString().split(",");
-            if (hostList.length > 0) {
-                sql.append(" AND (");
-                for (int i = 0; i < hostList.length; i++) {
-                    if (i > 0) sql.append(" OR ");
-                    String hostClause = caseInsensitive ? 
-                        "LOWER(" + columnName + ") LIKE LOWER(?)" : 
-                        columnName + " LIKE ?";
-                    sql.append(hostClause);
-                    params.add("%" + hostList[i].trim() + "%");
-                }
-                sql.append(")");
-            }
-        }
-    }
-    
-    /**
      * Helper method to add timestamp filtering for incremental updates.
      * 
      * @param sql The StringBuilder to append to
      * @param params The parameter list to add to
      * @param searchParams The search parameters map
      */
-    private void addTimestampFiltering(StringBuilder sql, List<Object> params, Map<String, String> searchParams) {
+    void addTimestampFiltering(StringBuilder sql, List<Object> params, Map<String, String> searchParams) {
         if (searchParams.containsKey("since")) {
             Long sinceMs = parseWindowBound("since", searchParams.get("since"));
             if (sinceMs != null) {
@@ -5767,23 +3626,4 @@ public class DatabaseService {
         }
     }
     
-    /**
-     * Helper method for Map<String, Object> parameter type.
-     */
-    private void addTimestampFilteringFromObjectMap(StringBuilder sql, List<Object> params, Map<String, Object> searchParams) {
-        if (searchParams.containsKey("since")) {
-            Long sinceMs = parseWindowBound("since", searchParams.get("since").toString());
-            if (sinceMs != null) {
-                sql.append(" AND timestamp > ?");
-                params.add(sinceMs);
-            }
-        }
-        if (searchParams.containsKey("until")) {
-            Long untilMs = parseWindowBound("until", searchParams.get("until").toString());
-            if (untilMs != null) {
-                sql.append(" AND timestamp <= ?");
-                params.add(untilMs);
-            }
-        }
-    }
 } 

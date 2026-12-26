@@ -3,7 +3,7 @@
 Canonical tool context lives in:
 
 - `README.md`
-- `TODO.md`
+- `TODO.md` (open work) and `CHANGELOG.md` (completed work)
 - `CLAUDE.md` for local agent routing and deviations
 
 This is an OpenJDK 21 Maven project loaded into Burp Suite Professional. Preserve

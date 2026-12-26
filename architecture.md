@@ -20,7 +20,7 @@ flowchart LR
     subgraph burp["Burp Suite Professional (JVM)"]
         subgraph ext["burp2api extension"]
             jav["Javalin HTTP/WS server<br/>127.0.0.1:7850"]
-            rh["RouteHandler<br/>+ 5 route registrars"]
+            rh["RouteHandler<br/>+ 10 route registrars"]
             atl["AllToolsLogger<br/>(Montoya HttpHandler)"]
             tq["TrafficQueue"]
             db["DatabaseService"]
@@ -66,11 +66,9 @@ flowchart TD
     cp["ConnectionPool → PooledConnection"]
     tq["TrafficQueue"]
     atl["AllToolsLogger<br/>(active capturer)"]
-    pl["ProxyLogger<br/>(DB capture disabled, #53)"]
-    rl["RepeaterLogger<br/>(DB capture disabled)"]
     so["StartupOperations<br/>(history import)"]
     rh["RouteHandler"]
-    reg["ScannerRouteRegistrar<br/>CollaboratorRouteRegistrar<br/>ConfigurationRouteRegistrar<br/>SessionRouteRegistrar<br/>BCheckRouteRegistrar"]
+    reg["ProxyRouteRegistrar<br/>ScannerRouteRegistrar<br/>ScopeRouteRegistrar<br/>AuthRouteRegistrar<br/>TrafficMetadataRouteRegistrar<br/>DocumentationRouteRegistrar<br/>CollaboratorRouteRegistrar<br/>ConfigurationRouteRegistrar<br/>SessionRouteRegistrar<br/>BCheckRouteRegistrar"]
     wsm["WebSocketManager<br/>+ EventBroadcaster"]
     stm["ScanTaskManager"]
     jav["Javalin :7850<br/>(loopback)"]
@@ -83,8 +81,6 @@ flowchart TD
     db --> cp
     ext --> tq
     ext --> atl
-    ext --> pl
-    ext --> rl
     ext --> so
     ext --> rh
     rh --> reg
@@ -104,7 +100,7 @@ flowchart TD
 
 Every tool's traffic (Proxy, Repeater, Intruder, Scanner, and requests the API itself sends) reaches `AllToolsLogger`, registered as a single Montoya `HttpHandler`. It is the **only** component that writes captures to the database, and it does so **synchronously on the Montoya handler thread** — one content-hash-deduplicated `proxy_traffic` row with byte-exact `request_raw`/`response_raw` BLOBs.
 
-The `TrafficQueue` is used **only** to fan out live events to WebSocket subscribers, not for the durable write. `ProxyLogger` and `RepeaterLogger` exist but their DB-capture paths are disabled: an earlier design wrote each proxied transaction twice and, under concurrent traffic, the second (asynchronous, heuristically correlated) writer orphaned empty-bodied rows. Collapsing all capture onto the one synchronous writer removed those duplicates (#53).
+The `TrafficQueue` is used **only** to fan out live events to WebSocket subscribers, not for the durable write. The former per-tool `ProxyLogger` and `RepeaterLogger` have been removed: that earlier design wrote each proxied transaction twice and, under concurrent traffic, the second (asynchronous, heuristically correlated) writer orphaned empty-bodied rows. All capture now goes through the one synchronous writer (#53).
 
 ```mermaid
 sequenceDiagram
@@ -127,11 +123,13 @@ sequenceDiagram
 
 ## Request lifecycle
 
-An inbound API request passes a timing-safe bearer-token check (skipped when no token is configured; `/health` is always exempt), matches a Javalin route owned by `RouteHandler` or one of the five registrars, and is served by a service or by `DatabaseService`. Reads take a pooled, per-thread read connection (`PRAGMA query_only=ON`); writes are serialized through a single `sharedWriteLock`, matching SQLite's single-writer model.
+An inbound API request first passes `ApiAccessGuard`, which applies three checks in order: a `Host` allowlist (loopback, the bind address, and `BURP2API_ALLOWED_HOSTS`; defeats DNS rebinding), a browser-origin check (a request carrying a foreign `Origin`, or a cross-site `Sec-Fetch-Site`, is refused unless listed in `BURP2API_ALLOWED_ORIGINS`), and a timing-safe bearer-token check (skipped when no token is configured; `/health` is always exempt). The same guard gates the `/ws/stream` upgrade through Javalin's access manager, because Javalin does not run HTTP before-handlers on a WebSocket upgrade. The request then matches a Javalin route owned by `RouteHandler` or one of its registrars and is served by a service or by `DatabaseService`. Every read takes a leased, pooled read connection (`PRAGMA query_only=ON`); writes are serialized through a single `sharedWriteLock`, matching SQLite's single-writer model. Code outside `DatabaseService` obtains connections only through `leaseReadConnection()`/`leaseWriteConnection()`, whose `close()` returns the lease and never closes the shared connection. `DatabaseService` keeps the public entry points and delegates statistics, body search, saved queries and history import to `TrafficStatsQueries`, `BodySearchQueries`, `SavedQueryStore` and `ProxyHistoryImporter`.
 
 ```mermaid
 flowchart LR
-    req["HTTP request"] --> before{"auth enabled?"}
+    req["HTTP request /<br/>WS upgrade"] --> guard{"ApiAccessGuard:<br/>Host + Origin ok?"}
+    guard -->|"no"| r403["403 Forbidden"]
+    guard -->|"yes"| before{"auth enabled?"}
     before -->|"yes — bad / missing token"| r401["401 Unauthorized"]
     before -->|"/health (exempt)"| route
     before -->|"valid token"| route["Javalin route match"]

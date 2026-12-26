@@ -47,7 +47,7 @@ mvn clean package
 ```
 
 The shaded extension JAR is written to
-`target/burp2api-1.1.6.jar`. In Burp Suite Professional, open
+`target/burp2api-1.2.0.jar`. In Burp Suite Professional, open
 **Extensions → Installed → Add**, select **Java**, and choose that JAR.
 
 Burp loads the JAR directly; there is no command-line entry point to install.
@@ -66,6 +66,8 @@ Environment variables:
 - `BURP2API_BIND` — bind interface (default `127.0.0.1`; use `0.0.0.0` only with a token)
 - `BURP2API_TOKEN` — optional bearer token; when set, every route except
   `/health` requires `Authorization: Bearer <token>`
+- `BURP2API_ALLOWED_HOSTS` — extra `Host` header names to accept, comma-separated. Loopback names and the bind address are always accepted; any other `Host` is refused with `403`. Set this when clients reach the API under another name (for example `host.docker.internal` or a lab DNS name).
+- `BURP2API_ALLOWED_ORIGINS` — browser origins allowed to call the API cross-origin, comma-separated (for example `https://tool.example`). Empty by default.
 - `BURP2API_DB_PATH`
 - `BURP2API_VERBOSE` — set `true` to lower the extension log level to `DEBUG`
   (per-request access logs, SQL, orphaned-response handling). Default `false`
@@ -110,6 +112,15 @@ export BURP2API_TOKEN="$(openssl rand -hex 24)"
 curl -H "Authorization: Bearer $BURP2API_TOKEN" http://localhost:7850/proxy/search
 ```
 
+The token also protects the WebSocket stream: send the same `Authorization` header on the upgrade request (`websocat -H "Authorization: Bearer $BURP2API_TOKEN" ws://localhost:7850/ws/stream`). A refused upgrade is answered with `401` before the socket opens.
+
+### Browser and DNS-rebinding protection
+
+The API serves captured traffic and drives Burp, so a web page open in your browser must not be able to reach it. These checks apply with or without a token, to HTTP routes and to the WebSocket upgrade:
+
+- **Host allowlist.** The `Host` header must name `localhost`, `127.0.0.1`, `[::1]`, the bind address, or an entry in `BURP2API_ALLOWED_HOSTS`. Anything else gets `403`. When bound to a wildcard address (`0.0.0.0`) with no allowlist configured, the reachable names are unknown and this check is off, so set a token.
+- **Origin check.** A request carrying an `Origin` header must be same-origin (the bundled `/docs` UI) or listed in `BURP2API_ALLOWED_ORIGINS`; a request whose `Sec-Fetch-Site` is `cross-site` or `same-site` is refused. Command-line clients and scripts send neither header and are unaffected.
+
 ## API usage
 
 Once the extension is loaded:
@@ -124,11 +135,11 @@ curl http://localhost:7850/scanner/issues
 so once you can reach it you can confirm you have the right instance:
 
 ```json
-{"status":"healthy","database":"connected","port":7850,"bind":"127.0.0.1","version":"1.1.6","timestamp":1234567890}
+{"status":"healthy","database":"connected","port":7850,"bind":"127.0.0.1","version":"1.2.0","timestamp":1234567890}
 ```
 
 The extension also logs the full base URL on load — look for
-`>>> burp2api v1.1.6 listening on http://127.0.0.1:7850 (docs: .../docs) <<<`
+`>>> burp2api v1.2.0 listening on http://127.0.0.1:7850 (docs: .../docs) <<<`
 in the Burp extension output if you are unsure which port it bound.
 
 `GET /version` additionally reports `schema_version` alongside `api_version`, a
@@ -139,7 +150,7 @@ fix — the reliable way to tell a current build from an older `1.0.1` one that
 stored some responses lossily:
 
 ```json
-{"api_version":"1.1.6","schema_version":14,"burp_version":{"name":"Burp Suite Professional","version_string":"2026.6","build_number":123456,"edition":"PROFESSIONAL"}}
+{"api_version":"1.2.0","schema_version":14,"burp_version":{"name":"Burp Suite Professional","version_string":"2026.6","build_number":123456,"edition":"PROFESSIONAL"}}
 ```
 
 ## Typical use cases

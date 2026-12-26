@@ -346,7 +346,7 @@ public class BCheckService {
     }
     
     private void createDatabaseTables() {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             String createBChecksTable = "CREATE TABLE IF NOT EXISTS bchecks (" +
                 "id TEXT PRIMARY KEY, " +
                 "name TEXT NOT NULL, " +
@@ -370,7 +370,7 @@ public class BCheckService {
     }
     
     private void loadExistingBChecks() {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseReadConnection()) {
             String selectBChecks = "SELECT * FROM bchecks";
             List<Map<String, Object>> rows = new ArrayList<>();
             
@@ -416,7 +416,7 @@ public class BCheckService {
     }
     
     private void persistBCheckMetadata(BCheckMetadata metadata) {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             String insertBCheck = "INSERT OR REPLACE INTO bchecks " +
                 "(id, name, description, script, script_hash, enabled, import_successful, import_errors, created_at) " +
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -440,7 +440,7 @@ public class BCheckService {
     }
     
     private void deleteBCheckFromDatabase(String bcheckId) {
-        try (Connection conn = databaseService.getConnection()) {
+        try (Connection conn = databaseService.leaseWriteConnection()) {
             String deleteBCheck = "DELETE FROM bchecks WHERE id = ?";
             try (PreparedStatement stmt = conn.prepareStatement(deleteBCheck)) {
                 stmt.setString(1, bcheckId);

@@ -10,9 +10,8 @@ REPO_ROOT = TOOL_ROOT.parent
 ROUTE_HANDLER = TOOL_ROOT / "src/main/java/com/burp2api/handlers/RouteHandler.java"
 
 # Registered routes that are deliberately not advertised in the endpoint
-# catalog: a dev-only route returning a hardcoded list, and a Swagger UI asset.
+# catalog: a Swagger UI asset.
 UNDOCUMENTED_ROUTES = {
-    ("GET", "/debug/routes"),
     ("GET", "/docs/swagger-ui.css"),
 }
 
@@ -32,7 +31,7 @@ def _registered_routes():
 def _catalog_entries():
     """The (method, path) pairs in RouteHandler.getEndpointList()."""
     source = ROUTE_HANDLER.read_text(encoding="utf-8")
-    start = source.index("private List<Map<String, String>> getEndpointList()")
+    start = source.index("List<Map<String, String>> getEndpointList()")
     end = source.index("\n    }\n", start)
     return {
         (match.group(1).upper(), match.group(2))
@@ -288,7 +287,7 @@ class Burp2ApiRepositoryContractTests(unittest.TestCase):
 
         # Curl lookup reads the public proxy_traffic.id space (same as search).
         curl_lookup = db[db.index("public Map<String, Object> getFullRequestDataForCurl"):]
-        curl_lookup = curl_lookup[: curl_lookup.index("\n    public ", 1)]
+        curl_lookup = curl_lookup[: curl_lookup.index("\n    }\n")]
         self.assertIn("readCurlRow", curl_lookup)
         self.assertIn("linkedProxyTrafficId", curl_lookup)
         self.assertIn('record.put("resolved_via", "id")', curl_lookup)
@@ -306,7 +305,10 @@ class Burp2ApiRepositoryContractTests(unittest.TestCase):
         self.assertIn("FROM traffic_meta", linked)
         self.assertIn("proxy_traffic_id IS NOT NULL", linked)
 
-        route = ROUTE_HANDLER.read_text(encoding="utf-8")
+        route = (
+            TOOL_ROOT
+            / "src/main/java/com/burp2api/handlers/TrafficMetadataRouteRegistrar.java"
+        ).read_text(encoding="utf-8")
         curl_route = route[route.index('app.get("/proxy/request/{id}/curl"'):]
         curl_route = curl_route[: curl_route.index("\n        });")]
         # Response exposes the resolved public id and how it was reached.

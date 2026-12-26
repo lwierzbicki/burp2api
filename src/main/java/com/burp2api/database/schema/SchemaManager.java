@@ -992,9 +992,16 @@ public class SchemaManager {
      * Checks if a table exists in the database.
      */
     public boolean tableExists(Connection connection, String tableName) throws SQLException {
-        DatabaseMetaData metaData = connection.getMetaData();
-        try (ResultSet rs = metaData.getTables(null, null, tableName, new String[]{"TABLE"})) {
-            return rs.next();
+        // Ask sqlite_master directly rather than JDBC metadata: newer sqlite-jdbc
+        // releases report an FTS5 table as type "VIRTUAL TABLE", so a getTables()
+        // filter on "TABLE" stopped seeing request_index/response_index and every
+        // body search silently fell back to LIKE. sqlite_master lists both as 'table'.
+        try (java.sql.PreparedStatement stmt = connection.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+            stmt.setString(1, tableName);
+            try (ResultSet rs = stmt.executeQuery()) {
+                return rs.next();
+            }
         }
     }
     

@@ -8,6 +8,7 @@ import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.project.Project;
 import com.burp2api.config.ApiConfig;
 import java.nio.file.Path;
+import java.util.List;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.util.Map;
@@ -170,6 +171,88 @@ class DatabaseServiceIdSpaceTest {
     void ensureRefusesWhenNoProxyTrafficRowHoldsTheId() {
         assertThat(databaseService.proxyTrafficExists(999_000L)).isFalse();
         assertThat(databaseService.ensureTrafficMetaForProxyId(999_000L)).isEqualTo(-1L);
+    }
+
+    // ---- #21 remainder: annotation reads and replay lineage ------------------
+
+    /**
+     * A tag filter on /proxy/search must return the request whose linked metadata
+     * row carries the tag. Joining on positional id equality returned the drifted
+     * row's annotation instead, so a just-written tag could not be read back.
+     */
+    @Test
+    void tagSearchResolvesThroughTheProxyTrafficIdLink() throws Exception {
+        insertProxyTraffic(500L, "POST", "http://proxy.test/real", "[Host: proxy.test]", null);
+        insertProxyTraffic(777L, "GET", "http://meta.test/other", "[Host: meta.test]", null);
+        insertTrafficMetaHashed(500L, "GET", "http://meta.test/other", "H-OTHER", "other", 777L);
+        insertTrafficMetaHashed(8000L, "POST", "http://proxy.test/real", "H-REAL", "real", 500L);
+        assertThat(databaseService.updateTrafficTags(500L, "sqli,confirmed")).isTrue();
+
+        List<Map<String, Object>> hits = databaseService.searchTraffic(new java.util.HashMap<>(Map.of("tags", "sqli")));
+
+        assertThat(hits).hasSize(1);
+        assertThat(hits.get(0).get("id")).isEqualTo(500L);
+        assertThat(hits.get(0).get("url")).isEqualTo("http://proxy.test/real");
+        assertThat(hits.get(0).get("tags")).isEqualTo("sqli,confirmed");
+    }
+
+    /** Both tables carry method/timestamp/session_tag; combining filters must not be ambiguous. */
+    @Test
+    void tagSearchCombinesWithOrdinaryColumnFilters() throws Exception {
+        insertProxyTraffic(500L, "POST", "http://proxy.test/real", "[Host: proxy.test]", null);
+        insertProxyTraffic(501L, "GET", "http://proxy.test/real", "[Host: proxy.test]", null);
+        insertTrafficMetaHashed(8000L, "POST", "http://proxy.test/real", "H-A", "a", 500L);
+        insertTrafficMetaHashed(8001L, "GET", "http://proxy.test/real", "H-B", "b", 501L);
+        databaseService.updateTrafficTags(500L, "sqli");
+        databaseService.updateTrafficTags(501L, "sqli");
+        databaseService.updateTrafficComment(501L, "needs retest");
+
+        Map<String, String> params = new java.util.HashMap<>(Map.of("tags", "sqli", "method", "POST"));
+        List<Map<String, Object>> hits = databaseService.searchTraffic(params);
+        assertThat(hits).extracting(h -> h.get("id")).containsExactly(500L);
+
+        Map<String, String> commented = new java.util.HashMap<>(Map.of("has_comments", "true"));
+        assertThat(databaseService.searchTraffic(commented)).extracting(h -> h.get("id")).containsExactly(501L);
+    }
+
+    /** The pagination total must apply the same tag/comment filters as the page itself. */
+    @Test
+    void searchCountAppliesAnnotationFilters() throws Exception {
+        insertProxyTraffic(500L, "POST", "http://proxy.test/a", "[Host: proxy.test]", null);
+        insertProxyTraffic(501L, "GET", "http://proxy.test/b", "[Host: proxy.test]", null);
+        insertProxyTraffic(502L, "GET", "http://proxy.test/c", "[Host: proxy.test]", null);
+        insertTrafficMetaHashed(8000L, "POST", "http://proxy.test/a", "H-A", "a", 500L);
+        databaseService.updateTrafficTags(500L, "sqli");
+
+        assertThat(databaseService.getSearchCount(new java.util.HashMap<>(Map.of("tags", "sqli")))).isEqualTo(1L);
+        assertThat(databaseService.getSearchCount(new java.util.HashMap<>(Map.of("has_tags", "true")))).isEqualTo(1L);
+        assertThat(databaseService.getSearchCount(new java.util.HashMap<>())).isEqualTo(3L);
+    }
+
+    /**
+     * Replay lineage is recorded and read in the public id space: both ids are
+     * proxy_traffic ids, whatever traffic_meta ids happen to exist.
+     */
+    @Test
+    void replayLineageIsRecordedAndReadInThePublicIdSpace() throws Exception {
+        insertProxyTraffic(500L, "POST", "http://proxy.test/real", "[Host: proxy.test]", null);
+        insertProxyTraffic(900L, "POST", "http://proxy.test/real", "[Host: proxy.test]", null);
+        // A drifted metadata row holding id 900 that describes some other request.
+        insertProxyTraffic(777L, "GET", "http://meta.test/other", "[Host: meta.test]", null);
+        insertTrafficMetaHashed(900L, "GET", "http://meta.test/other", "H-OTHER", "other", 777L);
+
+        assertThat(databaseService.setReplayLineage(900L, 500L)).isTrue();
+
+        List<Map<String, Object>> replays = databaseService.getReplayedFrom(500L);
+        assertThat(replays).hasSize(1);
+        assertThat(replays.get(0).get("id")).isEqualTo(900L);
+        assertThat(replays.get(0).get("url")).isEqualTo("http://proxy.test/real");
+        assertThat(databaseService.getReplayedFrom(777L)).isEmpty();
+    }
+
+    @Test
+    void replayLineageRefusesAnUnknownReplayId() {
+        assertThat(databaseService.setReplayLineage(424242L, 500L)).isFalse();
     }
 
     private String tagsOf(long trafficMetaId) throws Exception {

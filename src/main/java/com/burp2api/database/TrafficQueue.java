@@ -101,7 +101,7 @@ public class TrafficQueue {
         public final String responseHttpVersion;
 
         // The exact proxy_traffic.id this capture also wrote, when the caller
-        // knows it (AllToolsLogger/RepeaterLogger), so storeTrafficNormalized can
+        // knows it (AllToolsLogger), so storeTrafficNormalized can
         // record an exact traffic_meta -> proxy_traffic link instead of leaving
         // the two id spaces to be bridged heuristically (#28). <= 0 means unknown.
         public long proxyTrafficId = -1L;
