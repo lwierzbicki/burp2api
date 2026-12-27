@@ -114,6 +114,12 @@ curl -H "Authorization: Bearer $BURP2API_TOKEN" http://localhost:7850/proxy/sear
 
 The token also protects the WebSocket stream: send the same `Authorization` header on the upgrade request (`websocat -H "Authorization: Bearer $BURP2API_TOKEN" ws://localhost:7850/ws/stream`). A refused upgrade is answered with `401` before the socket opens.
 
+### Error responses
+
+A route that needs a JSON object answers a missing, malformed or non-object body with `400` and `{"error", "message", "path"}`. A `404` from a matched route describes the missing resource (an unknown task, BCheck, profile or id); only a path no route matches gets `API endpoint not found`. The `message` of a `500` is the first line of the underlying error with the home directory shortened to `~`; database errors are reported as `Database error (details are in the extension log)` and the full exception goes to the Burp extension log.
+
+`POST /bchecks/import-file` reads the path it is given, so it accepts only an existing regular file of at most 4 MiB whose name, after resolving symlinks, ends in `.bcheck`.
+
 ### Browser and DNS-rebinding protection
 
 The API serves captured traffic and drives Burp, so a web page open in your browser must not be able to reach it. These checks apply with or without a token, to HTTP routes and to the WebSocket upgrade:
@@ -437,6 +443,9 @@ curl -X POST http://localhost:7850/proxy/send \
 
 # 2a. Full request/response records, JSON or CSV. Exports every matching row -
 #     limit/offset are stripped. JSON is wrapped as {export_metadata, data}.
+#     Add max_rows=N to cap the export; the X-Export-Rows and X-Export-Truncated
+#     response headers (and export_metadata.truncated in JSON) say whether rows
+#     were left out.
 curl -OJ "http://localhost:7850/proxy/search/download?session_tag=VULN-014&format=json"
 curl -OJ "http://localhost:7850/proxy/search/download?session_tag=VULN-014&format=csv"
 
@@ -945,6 +954,15 @@ python -m unittest tests.test_repository_contract -v
 ```
 
 Run `mvn test` for Java compilation and Maven tests when Maven is installed.
+
+Neither suite loads the extension in Burp. After a build, load the jar in Burp Suite Professional and run the live smoke test against it:
+
+```bash
+python tests/smoke_live.py                      # http://127.0.0.1:7850, no token
+BURP2API_TOKEN=... python tests/smoke_live.py --base-url http://127.0.0.1:7850
+```
+
+It checks every read route, the access guard on HTTP and on the WebSocket upgrade, error handling, and one send/replay/tag/export round trip. The only request it sends through Burp targets the extension's own `/health` on loopback; it starts no scan or crawl. It leaves that request, one replay of it, and a `b2a-smoke` tag in the project's database, and prints only status codes and field names, never captured content.
 
 ## Limitations
 

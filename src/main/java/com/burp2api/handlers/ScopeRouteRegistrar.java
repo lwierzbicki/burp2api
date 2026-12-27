@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -142,7 +143,7 @@ class ScopeRouteRegistrar {
                 } catch (Exception scopeError) {
                     logger.warn("Failed to read project scope configuration: {}", scopeError.getMessage());
                     response.put("scope_configuration", null);
-                    response.put("error", "Failed to read project scope: " + scopeError.getMessage());
+                    response.put("error", "Failed to read project scope: " + ErrorMessages.forClient(scopeError));
                 }
                 
                 // Add API capabilities information
@@ -170,7 +171,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to get current scope", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve scope",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -201,7 +202,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to check scope for URL", e);
                 ctx.status(500).json(Map.of(
                     "error", "Scope check failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -209,7 +210,10 @@ class ScopeRouteRegistrar {
         //  Exclude URLs from scope
         app.post("/scope/exclude", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 List<String> urlsToExclude = new ArrayList<>();
                 
@@ -244,7 +248,7 @@ class ScopeRouteRegistrar {
                         logger.info("Added URL to exclusion scope: {}", url);
                     } catch (Exception e) {
                         logger.error("Failed to exclude URL from scope: {}", url, e);
-                        errors.add("Failed to exclude '" + url + "': " + e.getMessage());
+                        errors.add("Failed to exclude '" + url + "': " + ErrorMessages.forClient(e));
                     }
                 }
                 
@@ -268,7 +272,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to exclude URLs from scope", e);
                 ctx.status(500).json(Map.of(
                     "error", "Scope exclusion failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -335,7 +339,7 @@ class ScopeRouteRegistrar {
                     } catch (Exception e) {
                         ctx.status(400).json(Map.of(
                             "error", "Invalid JSON",
-                            "message", "Failed to parse JSON: " + e.getMessage()
+                            "message", "Failed to parse JSON: " + ErrorMessages.forClient(e)
                         ));
                         return;
                     }
@@ -384,7 +388,7 @@ class ScopeRouteRegistrar {
                         
                     } catch (Exception e) {
                         logger.error("Failed to add URL to {} scope: {}", scopeType, url, e);
-                        errors.add("Failed to add '" + url + "': " + e.getMessage());
+                        errors.add("Failed to add '" + url + "': " + ErrorMessages.forClient(e));
                     }
                 }
                 
@@ -410,7 +414,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to import URLs to scope", e);
                 ctx.status(500).json(Map.of(
                     "error", "Scope import failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -443,7 +447,7 @@ class ScopeRouteRegistrar {
                                             clearedIncludes.add(prefix);
                                             logger.info("Cleared include rule: {}", prefix);
                                         } catch (Exception e) {
-                                            errors.add("Failed to clear include rule " + prefix + ": " + e.getMessage());
+                                            errors.add("Failed to clear include rule " + prefix + ": " + ErrorMessages.forClient(e));
                                             logger.error("Failed to clear include rule: {}", prefix, e);
                                         }
                                     }
@@ -463,7 +467,7 @@ class ScopeRouteRegistrar {
                                             clearedExcludes.add(prefix);
                                             logger.info("Cleared exclude rule: {}", prefix);
                                         } catch (Exception e) {
-                                            errors.add("Failed to clear exclude rule " + prefix + ": " + e.getMessage());
+                                            errors.add("Failed to clear exclude rule " + prefix + ": " + ErrorMessages.forClient(e));
                                             logger.error("Failed to clear exclude rule: {}", prefix, e);
                                         }
                                     }
@@ -496,7 +500,7 @@ class ScopeRouteRegistrar {
                 } catch (Exception configError) {
                     logger.error("Failed to read project scope configuration for reset", configError);
                     response.put("error", "Failed to read scope configuration");
-                    response.put("message", "Could not access current scope rules: " + configError.getMessage());
+                    response.put("message", "Could not access current scope rules: " + ErrorMessages.forClient(configError));
                     ctx.status(500).json(response);
                     return;
                 }
@@ -515,7 +519,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to reset scope", e);
                 ctx.status(500).json(Map.of(
                     "error", "Scope reset failed",
-                    "message", e.getMessage(),
+                    "message", ErrorMessages.forClient(e),
                     "timestamp", System.currentTimeMillis()
                 ));
             }
@@ -555,7 +559,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to export project configuration", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to export project configuration",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -582,7 +586,7 @@ class ScopeRouteRegistrar {
                 } catch (IllegalArgumentException e) {
                     ctx.status(400).json(Map.of(
                         "error", "Invalid project configuration",
-                        "message", e.getMessage(),
+                        "message", ErrorMessages.forClient(e),
                         "hint", "Send a JSON object of project options (e.g. {\"project_options\":"
                             + "{\"connections\":{\"resource_pool\":{...}}}}) or a "
                             + "GET /scope/project-config export."
@@ -603,7 +607,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to import project configuration", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to import project configuration",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -647,7 +651,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to export user configuration", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to export user configuration",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -674,7 +678,7 @@ class ScopeRouteRegistrar {
                 } catch (IllegalArgumentException e) {
                     ctx.status(400).json(Map.of(
                         "error", "Invalid user configuration",
-                        "message", e.getMessage(),
+                        "message", ErrorMessages.forClient(e),
                         "hint", "Send a JSON object of user options (e.g. {\"user_options\":"
                             + "{\"rest_api\":{...}}}) or a GET /config/user-config export."
                     ));
@@ -694,7 +698,7 @@ class ScopeRouteRegistrar {
                 logger.error("Failed to import user configuration", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to import user configuration",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

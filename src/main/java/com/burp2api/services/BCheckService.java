@@ -142,16 +142,53 @@ public class BCheckService {
     /**
      * Import BCheck from file.
      */
-    public Map<String, Object> importBCheckFromFile(String filePath, String name, String description, boolean enabled) {
+    /** Largest file {@code import-file} will read; a script is capped at {@link #MAX_SCRIPT_SIZE} characters. */
+    static final long MAX_IMPORT_FILE_BYTES = 4L * MAX_SCRIPT_SIZE;
+
+    /**
+     * Validates a caller-supplied import path. The route reads whatever path it is
+     * given, so it is confined to BCheck scripts: an existing regular file whose
+     * real name (after following symlinks) ends in {@code .bcheck} and whose size
+     * is bounded.
+     *
+     * @throws IllegalArgumentException with a client-safe reason when the path is refused
+     */
+    static Path resolveImportPath(String filePath) {
+        Path real;
         try {
-            Path path = Paths.get(filePath);
-            if (!Files.exists(path)) {
-                return Map.of(
-                    "success", false,
-                    "error", "File not found: " + filePath
-                );
-            }
-            
+            real = Paths.get(filePath).toRealPath();
+        } catch (java.io.IOException | java.nio.file.InvalidPathException e) {
+            throw new IllegalArgumentException("File not found: " + filePath);
+        }
+        if (!Files.isRegularFile(real)) {
+            throw new IllegalArgumentException("Not a regular file: " + filePath);
+        }
+        if (!real.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".bcheck")) {
+            throw new IllegalArgumentException("Only .bcheck files can be imported (after resolving symlinks): " + filePath);
+        }
+        long size;
+        try {
+            size = Files.size(real);
+        } catch (java.io.IOException e) {
+            throw new IllegalArgumentException("File not found: " + filePath);
+        }
+        if (size > MAX_IMPORT_FILE_BYTES) {
+            throw new IllegalArgumentException("File is too large to import (" + size + " bytes, limit " + MAX_IMPORT_FILE_BYTES + ")");
+        }
+        return real;
+    }
+
+    public Map<String, Object> importBCheckFromFile(String filePath, String name, String description, boolean enabled) {
+        Path path;
+        try {
+            path = resolveImportPath(filePath);
+        } catch (IllegalArgumentException e) {
+            return Map.of(
+                "success", false,
+                "error", e.getMessage()
+            );
+        }
+        try {
             String script = Files.readString(path, StandardCharsets.UTF_8);
             return importBCheck(script, name != null ? name : path.getFileName().toString(), description, enabled);
             

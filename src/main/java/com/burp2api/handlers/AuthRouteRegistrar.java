@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -138,7 +139,7 @@ class AuthRouteRegistrar {
                 logger.error("Failed to retrieve cookies from cookie jar", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve cookies",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -146,7 +147,10 @@ class AuthRouteRegistrar {
         //  Add/inject cookies into Burp Cookie Jar
         app.post("/auth/cookies", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 // Check if Burp API and HTTP service are available
                 if (api == null || api.http() == null) {
                     ctx.status(503).json(Map.of(
@@ -216,7 +220,7 @@ class AuthRouteRegistrar {
                                     expiration = java.time.ZonedDateTime.parse(expirationStr);
                                 }
                             } catch (Exception e) {
-                                errors.add("Failed to parse expiration for cookie '" + name + "': " + e.getMessage());
+                                errors.add("Failed to parse expiration for cookie '" + name + "': " + ErrorMessages.forClient(e));
                             }
                         }
                         
@@ -235,7 +239,7 @@ class AuthRouteRegistrar {
                         
                     } catch (Exception e) {
                         logger.error("Failed to add cookie", e);
-                        errors.add("Failed to add cookie: " + e.getMessage());
+                        errors.add("Failed to add cookie: " + ErrorMessages.forClient(e));
                     }
                 }
                 
@@ -260,7 +264,7 @@ class AuthRouteRegistrar {
                 logger.error("Failed to inject cookies", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to inject cookies",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -268,7 +272,10 @@ class AuthRouteRegistrar {
         //  Configure token injection headers
         app.post("/auth/tokens", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Handle both formats: direct fields or headers object
                 String headerName = (String) requestData.get("header_name");
@@ -358,7 +365,7 @@ class AuthRouteRegistrar {
                 logger.error("Failed to configure token injection", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to configure token injection",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -419,7 +426,7 @@ class AuthRouteRegistrar {
                 logger.error("Failed to retrieve token configurations", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve token configurations",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

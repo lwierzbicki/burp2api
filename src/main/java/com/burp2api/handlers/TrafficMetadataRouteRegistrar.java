@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -113,7 +114,7 @@ class TrafficMetadataRouteRegistrar {
                 logger.error("Failed to search request bodies", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to search request bodies",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -160,7 +161,7 @@ class TrafficMetadataRouteRegistrar {
                 logger.error("Failed to search response bodies", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to search response bodies",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -198,7 +199,7 @@ class TrafficMetadataRouteRegistrar {
                 logger.error("Failed to get replay lineage", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get replay lineage",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -268,7 +269,7 @@ class TrafficMetadataRouteRegistrar {
                 logger.error("Failed to generate curl command", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to generate curl command",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -326,7 +327,7 @@ class TrafficMetadataRouteRegistrar {
                 logger.error("Failed to read raw capture", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to read raw capture",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

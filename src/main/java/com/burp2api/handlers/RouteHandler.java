@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -33,6 +34,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.javalin.Javalin;
 import io.javalin.http.Context;
+import io.javalin.http.NotFoundResponse;
 import io.javalin.json.JsonMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -157,6 +159,24 @@ public class RouteHandler {
      * 
      * @param app The Javalin application instance
      */
+    /**
+     * Answers a request that no route matched. Javalin raises
+     * {@link NotFoundResponse} for those, so this is mapped as an exception
+     * handler rather than a 404 error handler: an error handler also runs for the
+     * 404 a route sets itself for a missing resource and would replace its body.
+     */
+    static void handleNotFound(Context ctx) {
+        logger.warn("API endpoint not found: {} {}", ctx.method(), ctx.path());
+
+        Map<String, Object> errorResponse = new HashMap<>();
+        errorResponse.put("error", "Not found");
+        errorResponse.put("message", "API endpoint not found");
+        errorResponse.put("timestamp", System.currentTimeMillis());
+        errorResponse.put("path", ctx.path());
+
+        ctx.status(404).json(errorResponse);
+    }
+
     public void registerRoutes(Javalin app) {
         logger.info("Registering API routes");
 
@@ -167,7 +187,7 @@ public class RouteHandler {
         // Specific mapper so guard refusals render as 401/403 instead of the generic 500 handler below.
         app.exception(io.javalin.http.HttpResponseException.class, (e, ctx) -> {
             ctx.status(e.getStatus()).json(Map.of(
-                "error", e.getMessage(),
+                "error", ErrorMessages.forClient(e),
                 "status", e.getStatus()
             ));
         });
@@ -220,7 +240,7 @@ public class RouteHandler {
             
             Map<String, Object> errorResponse = new HashMap<>();
             errorResponse.put("error", "Internal server error");
-            errorResponse.put("message", exception.getMessage());
+            errorResponse.put("message", ErrorMessages.forClient(exception));
             errorResponse.put("timestamp", System.currentTimeMillis());
             errorResponse.put("path", ctx.path());
             
@@ -228,17 +248,7 @@ public class RouteHandler {
         });
         
         // Add 404 handler
-        app.error(404, ctx -> {
-            logger.warn("API endpoint not found: {} {}", ctx.method(), ctx.path());
-            
-            Map<String, Object> errorResponse = new HashMap<>();
-            errorResponse.put("error", "Not found");
-            errorResponse.put("message", "API endpoint not found");
-            errorResponse.put("timestamp", System.currentTimeMillis());
-            errorResponse.put("path", ctx.path());
-            
-            ctx.json(errorResponse);
-        });
+        app.exception(NotFoundResponse.class, (e, ctx) -> handleNotFound(ctx));
         
         // Root endpoint
         app.get("/", ctx -> {
@@ -353,7 +363,10 @@ public class RouteHandler {
             if (!checkDatabaseAvailable(ctx)) return;
             
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Extract request IDs. Each entry may be a bare id or an object
                 // {id, expect:{method?,url?}} that asserts which request the id
@@ -535,7 +548,7 @@ public class RouteHandler {
                         Map<String, Object> error = new HashMap<>();
                         error.put("original_id", record.get("id"));
                         error.put("url", record.get("url"));
-                        error.put("error", e.getMessage());
+                        error.put("error", ErrorMessages.forClient(e));
                         errors.add(error);
                     }
                 }
@@ -575,7 +588,7 @@ public class RouteHandler {
                 logger.error("Replay endpoint error: {}", e.getMessage());
                 ctx.status(500).json(Map.of(
                     "error", "Failed to process replay request",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -585,7 +598,10 @@ public class RouteHandler {
             if (!checkDatabaseAvailable(ctx)) return;
             
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 String name = (String) requestData.get("name");
                 Map<String, Object> queryParams = (Map<String, Object>) requestData.get("query_params");
                 String description = (String) requestData.get("description");
@@ -635,7 +651,7 @@ public class RouteHandler {
                 logger.error("Failed to save query", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to save query",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -673,7 +689,7 @@ public class RouteHandler {
                 logger.error("Failed to list saved queries", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to list queries",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -694,7 +710,7 @@ public class RouteHandler {
                     ctx.status(404).json(Map.of("error", "Query not found"));
                 }
             } catch (Exception e) {
-                ctx.status(500).json(Map.of("error", "Database error", "message", e.getMessage()));
+                ctx.status(500).json(Map.of("error", "Database error", "message", ErrorMessages.forClient(e)));
             }
         });
         
@@ -709,7 +725,7 @@ public class RouteHandler {
                     ctx.status(404).json(Map.of("error", "Query not found"));
                 }
             } catch (Exception e) {
-                ctx.status(500).json(Map.of("error", "Database error", "message", e.getMessage()));
+                ctx.status(500).json(Map.of("error", "Database error", "message", ErrorMessages.forClient(e)));
             }
         });
         
@@ -768,7 +784,7 @@ public class RouteHandler {
                 logger.error("Failed to get WebSocket stats", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get WebSocket stats",
-                    "message", e.getMessage() != null ? e.getMessage() : "Unknown error"
+                    "message", ErrorMessages.forClient(e) != null ? ErrorMessages.forClient(e) : "Unknown error"
                 ));
             }
         });
@@ -809,7 +825,7 @@ public class RouteHandler {
                 logger.error("Failed to send WebSocket test broadcast", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to send test broadcast",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -923,7 +939,7 @@ public class RouteHandler {
             
             // Proxy traffic management
             Map.of("method", "GET", "path", "/proxy/search", "description", "Search captured traffic (this store only; run POST /proxy/import-history first for pre-existing browser history). Filters: url, match, method, host, hosts[], status_code, session_tag, tags, has_tags, has_comments, comment, case_insensitive, start_time, end_time, since, limit, offset. The 'url' filter is a substring match by default; use match=exact to pin one full URL exactly, or wildcards (* and ?) in 'url'. To locate one specific captured request reliably, tag it (POST /proxy/tag or the send/replay session_tag) and filter by session_tag. Returns an object with a 'results' array, count, total_count, filters, and 'pagination' only when limit/offset is set."),
-            Map.of("method", "GET", "path", "/proxy/search/download", "description", "Download search results as JSON or CSV (format=json|csv)"),
+            Map.of("method", "GET", "path", "/proxy/search/download", "description", "Download search results as JSON or CSV (format=json|csv). Exports every matching row; limit/offset are ignored. Optional max_rows caps the export; X-Export-Rows and X-Export-Truncated report the outcome"),
             Map.of("method", "GET", "path", "/proxy/search/metadata", "description", "Search tagged and commented records with metadata filters (tags, has_tags, has_comments, comment, session_tag, limit)"),
             Map.of("method", "GET", "path", "/proxy/history", "description", "Get proxy history with optimized scope filtering and performance enhancements (limit, offset, isInScope, notInScope)"),
             Map.of("method", "POST", "path", "/proxy/send", "description", "Send HTTP request and capture response (requires: method, url; optional: headers as newline-separated 'Name: Value' lines, body, session_tag, cookie_jar=use|reset|off for a session_tag-scoped cookie jar, follow_redirects, max_redirects)"),
@@ -1003,7 +1019,7 @@ public class RouteHandler {
             // BCheck management
             Map.of("method", "GET", "path", "/bchecks", "description", "List imported BChecks"),
             Map.of("method", "POST", "path", "/bchecks", "description", "Import a BCheck from an inline script (requires: script; optional: name, description, enabled)"),
-            Map.of("method", "POST", "path", "/bchecks/import-file", "description", "Import a BCheck from a file on the Burp host (requires: file_path; optional: name, description, enabled)"),
+            Map.of("method", "POST", "path", "/bchecks/import-file", "description", "Import a BCheck from a .bcheck file on the Burp host (requires: file_path; optional: name, description, enabled)"),
             Map.of("method", "GET", "path", "/bchecks/{bcheckId}", "description", "Get one BCheck's details (requires: bcheckId path parameter)"),
             Map.of("method", "DELETE", "path", "/bchecks/{bcheckId}", "description", "Delete a BCheck (requires: bcheckId path parameter)"),
             Map.of("method", "POST", "path", "/bchecks/validate", "description", "Security-validate a BCheck script without importing it (requires: script)"),
@@ -1259,7 +1275,10 @@ public class RouteHandler {
             if (!checkDatabaseAvailable(ctx)) return;
             try {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 String seedHost = (String) requestData.get("seed_host");
                 if (seedHost == null || seedHost.isBlank()) {
                     ctx.status(400).json(Map.of(
@@ -1283,7 +1302,7 @@ public class RouteHandler {
                 logger.error("Failed to seed session cookie jar", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to seed session cookie jar",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

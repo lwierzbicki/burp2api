@@ -211,7 +211,7 @@
     },
     "/bchecks/import-file": {
       "post": {
-        "description": "Import a BCheck from a file on the Burp host (requires: file_path; optional: name, description, enabled)",
+        "description": "Import a BCheck from a .bcheck file on the Burp host (requires: file_path; optional: name, description, enabled)",
         "responses": {
           "200": {
             "content": {
@@ -230,7 +230,7 @@
             "description": "Internal server error"
           }
         },
-        "summary": "Import a BCheck from a file on the Burp host (requires: file_path; optional: name, description, enabled)",
+        "summary": "Import a BCheck from a .bcheck file on the Burp host (requires: file_path; optional: name, description, enabled)",
         "tags": [
           "BChecks"
         ]
@@ -2067,7 +2067,7 @@
     },
     "/proxy/search/download": {
       "get": {
-        "description": "Download search results as JSON or CSV (format=json|csv)",
+        "description": "Download search results as JSON or CSV (format=json|csv). Exports every matching row; limit/offset are ignored. Optional max_rows caps the export; X-Export-Rows and X-Export-Truncated report the outcome",
         "responses": {
           "200": {
             "content": {
@@ -2086,7 +2086,7 @@
             "description": "Internal server error"
           }
         },
-        "summary": "Download search results as JSON or CSV (format=json|csv)",
+        "summary": "Download search results as JSON or CSV (format=json|csv). Exports every matching row; limit/offset are ignored. Optional max_rows caps the export; X-Export-Rows and X-Export-Truncated report the outcome",
         "tags": [
           "Proxy"
         ]

@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -72,7 +73,7 @@ public class CollaboratorRouteRegistrar {
                     statusMessage = "Collaborator is disabled or not configured";
                 } catch (Exception e) {
                     isAvailable = false;
-                    statusMessage = "Collaborator error: " + e.getMessage();
+                    statusMessage = "Collaborator error: " + ErrorMessages.forClient(e);
                 }
                 
                 response.put("available", isAvailable);
@@ -85,7 +86,7 @@ public class CollaboratorRouteRegistrar {
                 logger.error("Error checking collaborator status", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to check collaborator status",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -117,7 +118,7 @@ public class CollaboratorRouteRegistrar {
                             burp.api.montoya.collaborator.CollaboratorPayload payload = client.generatePayload();
                             clientInfo.put("sample_hostname", payload.toString());
                         } catch (Exception e) {
-                            clientInfo.put("payload_error", e.getMessage());
+                            clientInfo.put("payload_error", ErrorMessages.forClient(e));
                         }
                         
                         discoveredSecrets.add(clientInfo);
@@ -151,7 +152,7 @@ public class CollaboratorRouteRegistrar {
                             .collect(java.util.stream.Collectors.toList()));
                             
                 } catch (Exception e) {
-                    reflectionAttempts.put("reflection_error", e.getMessage());
+                    reflectionAttempts.put("reflection_error", ErrorMessages.forClient(e));
                 }
                 response.put("reflection_attempts", reflectionAttempts);
                 
@@ -166,7 +167,7 @@ public class CollaboratorRouteRegistrar {
                 logger.error("Error in secret discovery", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to discover secrets",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -216,7 +217,7 @@ public class CollaboratorRouteRegistrar {
                         
                     } catch (Exception e) {
                         secretResults.put("secret_" + secretKey.substring(0, 8), Map.of(
-                            "error", e.getMessage(),
+                            "error", ErrorMessages.forClient(e),
                             "secret_key", secretKey.substring(0, 8) + "..."
                         ));
                     }
@@ -235,7 +236,7 @@ public class CollaboratorRouteRegistrar {
                 logger.error("Error retrieving global collaborator interactions", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve global interactions",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -367,7 +368,7 @@ public class CollaboratorRouteRegistrar {
                 logger.error("Failed to generate collaborator payloads", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to generate collaborator payloads",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -534,7 +535,7 @@ public class CollaboratorRouteRegistrar {
                 logger.error("Failed to create collaborator client", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to create collaborator client",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -625,7 +626,7 @@ public class CollaboratorRouteRegistrar {
                 logger.error("Failed to retrieve collaborator interactions", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve collaborator interactions",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

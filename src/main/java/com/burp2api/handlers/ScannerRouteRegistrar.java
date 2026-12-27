@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.Interaction;
 import burp.api.montoya.scanner.BuiltInAuditConfiguration;
@@ -206,7 +207,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to retrieve scanner issues", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve scanner issues",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -238,7 +239,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to get scanner queue status", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get scanner queue status",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -246,7 +247,10 @@ public class ScannerRouteRegistrar {
         // Scan raw request
         app.post("/scanner/scan-request", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Validate required fields
                 if (!requestData.containsKey("method") || !requestData.containsKey("url")) {
@@ -466,7 +470,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to initiate scan", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to initiate scan",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -474,7 +478,10 @@ public class ScannerRouteRegistrar {
         // Scan multiple URLs
         app.post("/scanner/scan-url-list", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Extract URLs - support both 'urls' array and single 'url'
                 List<String> urls = new ArrayList<>();
@@ -581,7 +588,7 @@ public class ScannerRouteRegistrar {
                         scanResult.put("url", url);
                         scanResult.put("method", method);
                         scanResult.put("status", "failed");
-                        scanResult.put("error", e.getMessage());
+                        scanResult.put("error", ErrorMessages.forClient(e));
                         scanResults.add(scanResult);
                     }
                 }
@@ -633,7 +640,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to initiate bulk scan", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to initiate bulk scan",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -641,7 +648,10 @@ public class ScannerRouteRegistrar {
         // POST /scanner/crawl - Start crawl with seed URLs
         app.post("/scanner/crawl", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Extract seed URLs - support both 'urls' array and single 'url'
                 List<String> seedUrls = new ArrayList<>();
@@ -795,13 +805,13 @@ public class ScannerRouteRegistrar {
                 ctx.status(400).json(Map.of(
                     "error", "Invalid numeric parameter",
                     "message", "max_depth and max_duration_minutes must be valid integers",
-                    "details", e.getMessage()
+                    "details", ErrorMessages.forClient(e)
                 ));
             } catch (Exception e) {
                 logger.error("Failed to initiate crawl", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to initiate crawl",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -882,7 +892,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to list scan tasks", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to list scan tasks",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -941,7 +951,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to get scan task details", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get scan task details",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -997,7 +1007,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to cancel scan task", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to cancel scan task",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1017,7 +1027,10 @@ public class ScannerRouteRegistrar {
         // POST /scanner/enhanced-scan - Enhanced scan with advanced options
         app.post("/scanner/enhanced-scan", ctx -> {
             try {
-                com.burp2api.models.ScanRequest scanRequest = ctx.bodyAsClass(com.burp2api.models.ScanRequest.class);
+                com.burp2api.models.ScanRequest scanRequest = JsonBody.read(ctx, com.burp2api.models.ScanRequest.class);
+                if (scanRequest == null) {
+                    return;
+                }
                 
                 // Validate scan request
                 List<String> validationErrors = scanRequest.validate();
@@ -1061,7 +1074,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to start enhanced scan", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to start enhanced scan",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1121,7 +1134,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to get scan configurations", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get scan configurations",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1174,7 +1187,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to get scan presets", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get scan presets",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1182,7 +1195,10 @@ public class ScannerRouteRegistrar {
         // POST /scanner/enhanced-scan/validate - Validate scan configuration
         app.post("/scanner/enhanced-scan/validate", ctx -> {
             try {
-                com.burp2api.models.ScanRequest scanRequest = ctx.bodyAsClass(com.burp2api.models.ScanRequest.class);
+                com.burp2api.models.ScanRequest scanRequest = JsonBody.read(ctx, com.burp2api.models.ScanRequest.class);
+                if (scanRequest == null) {
+                    return;
+                }
                 
                 List<String> validationErrors = scanRequest.validate();
                 
@@ -1207,7 +1223,7 @@ public class ScannerRouteRegistrar {
                 logger.error("Failed to validate scan configuration", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to validate scan configuration",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import com.burp2api.config.ApiConfig;
 import com.burp2api.database.DatabaseService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -122,7 +123,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to get current configuration", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to retrieve configuration: " + e.getMessage()
+                "message", "Failed to retrieve configuration: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -132,7 +133,10 @@ public class ConfigurationRouteRegistrar {
      */
     private void updateConfiguration(Context ctx) {
         try {
-            Map<String, Object> updateRequest = ctx.bodyAsClass(Map.class);
+            Map<String, Object> updateRequest = JsonBody.readObject(ctx);
+            if (updateRequest == null) {
+                return;
+            }
             Map<String, Object> newConfig = (Map<String, Object>) updateRequest.get("configuration");
             
             if (newConfig == null) {
@@ -185,7 +189,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to update configuration", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to update configuration: " + e.getMessage()
+                "message", "Failed to update configuration: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -209,7 +213,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to get configuration profiles", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to retrieve configuration profiles: " + e.getMessage()
+                "message", "Failed to retrieve configuration profiles: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -239,7 +243,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to get configuration profile", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to retrieve configuration profile: " + e.getMessage()
+                "message", "Failed to retrieve configuration profile: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -250,7 +254,10 @@ public class ConfigurationRouteRegistrar {
     private void saveConfigurationProfile(Context ctx) {
         try {
             String profileName = ctx.pathParam("profile");
-            Map<String, Object> profileConfig = ctx.bodyAsClass(Map.class);
+            Map<String, Object> profileConfig = JsonBody.readObject(ctx);
+            if (profileConfig == null) {
+                return;
+            }
             
             // Validate profile configuration
             List<String> validationErrors = validateConfigurationData(profileConfig);
@@ -275,7 +282,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to save configuration profile", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to save configuration profile: " + e.getMessage()
+                "message", "Failed to save configuration profile: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -315,7 +322,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to delete configuration profile", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to delete configuration profile: " + e.getMessage()
+                "message", "Failed to delete configuration profile: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -349,7 +356,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to get environment variables", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to retrieve environment variables: " + e.getMessage()
+                "message", "Failed to retrieve environment variables: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -359,7 +366,10 @@ public class ConfigurationRouteRegistrar {
      */
     private void validateConfiguration(Context ctx) {
         try {
-            Map<String, Object> configToValidate = ctx.bodyAsClass(Map.class);
+            Map<String, Object> configToValidate = JsonBody.readObject(ctx);
+            if (configToValidate == null) {
+                return;
+            }
             
             List<String> validationErrors = validateConfigurationData(configToValidate);
             
@@ -382,7 +392,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to validate configuration", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to validate configuration: " + e.getMessage()
+                "message", "Failed to validate configuration: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -424,7 +434,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to reload configuration", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to reload configuration: " + e.getMessage()
+                "message", "Failed to reload configuration: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -468,7 +478,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to list databases", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to list databases: " + e.getMessage()
+                "message", "Failed to list databases: " + ErrorMessages.forClient(e)
             ));
         }
     }
@@ -522,7 +532,7 @@ public class ConfigurationRouteRegistrar {
             logger.error("Failed to delete database", e);
             ctx.status(500).json(Map.of(
                 "status", "error",
-                "message", "Failed to delete database: " + e.getMessage()
+                "message", "Failed to delete database: " + ErrorMessages.forClient(e)
             ));
         }
     }

@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import com.burp2api.config.ApiConfig;
 import com.burp2api.database.DatabaseService;
 import io.javalin.Javalin;
@@ -55,7 +56,10 @@ public class SessionRouteRegistrar {
         app.post("/session/tag", ctx -> {
             try {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 String newSessionTag = (String) requestData.get("session_tag");
                 
                 // Update the configuration with auto-generation if needed
@@ -73,7 +77,7 @@ public class SessionRouteRegistrar {
                 logger.error("Failed to update session tag", e);
                 ctx.status(400).json(Map.of(
                     "error", "Failed to update session tag",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -99,7 +103,7 @@ public class SessionRouteRegistrar {
                 logger.error("Failed to generate new session tag", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to generate new session tag",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -128,7 +132,7 @@ public class SessionRouteRegistrar {
                 logger.error("Failed to get session history", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get session history",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

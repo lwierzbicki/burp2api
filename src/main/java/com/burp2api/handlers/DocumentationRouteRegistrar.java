@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -96,7 +97,10 @@ class DocumentationRouteRegistrar {
         // Advanced Response Analysis Endpoints
         app.post("/proxy/analyze/compare", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 if (!requestData.containsKey("request_ids")) {
                     ctx.status(400).json(Map.of(
@@ -129,14 +133,17 @@ class DocumentationRouteRegistrar {
                 logger.error("Response comparison analysis failed", e);
                 ctx.status(500).json(Map.of(
                     "error", "Analysis failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
         
         app.post("/proxy/analyze/keywords", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 if (!requestData.containsKey("request_ids") || !requestData.containsKey("keywords")) {
                     ctx.status(400).json(Map.of(
@@ -166,7 +173,7 @@ class DocumentationRouteRegistrar {
                 logger.error("Keyword analysis failed", e);
                 ctx.status(500).json(Map.of(
                     "error", "Analysis failed", 
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -174,7 +181,10 @@ class DocumentationRouteRegistrar {
         // Real-time Proxy Interception Endpoints (2025.8+)
         app.post("/proxy/intercept/rules", ctx -> {
             try {
-                Map<String, Object> ruleData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> ruleData = JsonBody.readObject(ctx);
+                if (ruleData == null) {
+                    return;
+                }
                 
                 if (!ruleData.containsKey("name") || !ruleData.containsKey("type") || 
                     !ruleData.containsKey("condition") || !ruleData.containsKey("action")) {
@@ -250,7 +260,7 @@ class DocumentationRouteRegistrar {
                 logger.error("Failed to create interception rule", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to create rule",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -273,7 +283,7 @@ class DocumentationRouteRegistrar {
                 logger.error("Failed to get interception rules", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get rules",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -282,7 +292,10 @@ class DocumentationRouteRegistrar {
         app.post("/proxy/intercept/rules/{ruleId}/toggle", ctx -> {
             try {
                 String ruleId = ctx.pathParam("ruleId");
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 if (!requestData.containsKey("enabled")) {
                     ctx.status(400).json(Map.of(
@@ -324,7 +337,7 @@ class DocumentationRouteRegistrar {
                 logger.error("Failed to toggle interception rule", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to toggle rule",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -363,7 +376,7 @@ class DocumentationRouteRegistrar {
                 logger.error("Failed to delete interception rule", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to delete rule",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });

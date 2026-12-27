@@ -1,5 +1,7 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
+import com.burp2api.utils.ExportLimit;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
@@ -128,7 +130,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to search proxy traffic", e);
                 ctx.status(500).json(Map.of(
                     "error", "Search failed",
-                    "message", String.valueOf(e.getMessage())
+                    "message", String.valueOf(ErrorMessages.forClient(e))
                 ));
             }
         });
@@ -152,11 +154,28 @@ class ProxyRouteRegistrar {
             
             Map<String, String> searchParams = handler.extractSearchParams(ctx);
             
-            // Remove pagination for export (export all matching results)
+            // An export returns every matching row: limit/offset are ignored. max_rows is
+            // the explicit, opt-in cap, and a capped export reports that it was cut short.
+            ExportLimit exportLimit;
+            try {
+                exportLimit = ExportLimit.parse(ctx.queryParam("max_rows"));
+            } catch (IllegalArgumentException e) {
+                ctx.status(400).json(Map.of(
+                    "error", "Invalid max_rows",
+                    "message", ErrorMessages.forClient(e)
+                ));
+                return;
+            }
             searchParams.remove("limit");
             searchParams.remove("offset");
+            searchParams.remove("max_rows");
+            if (exportLimit.isLimited()) {
+                searchParams.put("limit", exportLimit.queryLimit());
+            }
             
             List<Map<String, Object>> results = databaseService.searchTraffic(searchParams);
+            boolean truncated = exportLimit.trim(results);
+            searchParams.remove("limit");
             if (format.equals("json")) {
                 handler.annotateRecords(results);
             }
@@ -164,17 +183,23 @@ class ProxyRouteRegistrar {
             // Set appropriate headers for file download
             String filename = "proxy_traffic_" + System.currentTimeMillis() + "." + format;
             ctx.header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+            ctx.header("X-Export-Rows", String.valueOf(results.size()));
+            ctx.header("X-Export-Truncated", String.valueOf(truncated));
             
             if (format.equals("json")) {
+                Map<String, Object> exportMetadata = new LinkedHashMap<>();
+                exportMetadata.put("timestamp", System.currentTimeMillis());
+                exportMetadata.put("total_records", results.size());
+                exportMetadata.put("truncated", truncated);
+                if (exportLimit.isLimited()) {
+                    exportMetadata.put("max_rows", exportLimit.maxRows());
+                }
+                exportMetadata.put("filters", searchParams);
+                Map<String, Object> export = new LinkedHashMap<>();
+                export.put("export_metadata", exportMetadata);
+                export.put("data", results);
                 ctx.contentType("application/json")
-                   .result(objectMapper.writeValueAsString(Map.of(
-                       "export_metadata", Map.of(
-                           "timestamp", System.currentTimeMillis(),
-                           "total_records", results.size(),
-                           "filters", searchParams
-                       ),
-                       "data", results
-                   )));
+                   .result(objectMapper.writeValueAsString(export));
             } else if (format.equals("csv")) {
                 ctx.contentType("text/csv")
                    .result(convertToCsv(results));
@@ -374,7 +399,10 @@ class ProxyRouteRegistrar {
         //  Replay endpoint - Send raw request and capture response
         app.post("/proxy/send", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Validate required fields
                 if (!requestData.containsKey("method") || !requestData.containsKey("url")) {
@@ -638,7 +666,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to send/replay request", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to send request",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -719,7 +747,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to process upload", e);
                 ctx.status(500).json(Map.of(
                     "error", "Upload processing failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -754,7 +782,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to import proxy history", e);
                 ctx.status(500).json(Map.of(
                     "error", "Import failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -763,7 +791,10 @@ class ProxyRouteRegistrar {
         app.post("/proxy/tag", ctx -> {
             try {
                 // Skip database check for now
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 Object requestIdObj = requestData.get("request_id");
                 Object tagsObj = requestData.get("tags");
                 
@@ -819,7 +850,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to update traffic tags", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to update tags",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -827,7 +858,10 @@ class ProxyRouteRegistrar {
         // Add comment to traffic record (full functionality restored)
         app.post("/proxy/comment", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 Object requestIdObj = requestData.get("request_id");
                 String comment = (String) requestData.get("comment");
                 
@@ -870,7 +904,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to update traffic comment", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to update comment",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -926,7 +960,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to retrieve tagged records", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve tagged records",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -980,7 +1014,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to retrieve commented records", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve commented records",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1095,7 +1129,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to search metadata", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to search tagged/commented records",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1148,7 +1182,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to delete traffic records", e);
                 ctx.status(500).json(Map.of(
                     "error", "Delete operation failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1156,7 +1190,10 @@ class ProxyRouteRegistrar {
         //  Replay matched results from a search
         app.post("/proxy/replay-matched", ctx -> {
             try {
-                Map<String, Object> requestData = ctx.bodyAsClass(Map.class);
+                Map<String, Object> requestData = JsonBody.readObject(ctx);
+                if (requestData == null) {
+                    return;
+                }
                 
                 // Extract search parameters or record IDs
                 Map<String, String> searchParams = new HashMap<>();
@@ -1259,7 +1296,7 @@ class ProxyRouteRegistrar {
                         logger.error("Failed to replay record {}", record.get("id"), e);
                         Map<String, Object> error = new HashMap<>();
                         error.put("record_id", record.get("id"));
-                        error.put("error", e.getMessage());
+                        error.put("error", ErrorMessages.forClient(e));
                         errors.add(error);
                     }
                 }
@@ -1281,7 +1318,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to replay matched records", e);
                 ctx.status(500).json(Map.of(
                     "error", "Replay operation failed",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1321,7 +1358,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to get hosts list", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to retrieve hosts",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1343,7 +1380,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to get traffic statistics", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get statistics",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1382,7 +1419,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to get traffic timeline", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to get timeline",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1416,7 +1453,7 @@ class ProxyRouteRegistrar {
                 logger.error("Failed to export HAR file", e);
                 ctx.status(500).json(Map.of(
                     "error", "Failed to export HAR",
-                    "message", e.getMessage()
+                    "message", ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -1512,12 +1549,12 @@ class ProxyRouteRegistrar {
                     }
                     
                 } catch (Exception e) {
-                    errors.add("Failed to process HAR entry: " + e.getMessage());
+                    errors.add("Failed to process HAR entry: " + ErrorMessages.forClient(e));
                 }
             }
             
         } catch (Exception e) {
-            errors.add("Failed to parse HAR data: " + e.getMessage());
+            errors.add("Failed to parse HAR data: " + ErrorMessages.forClient(e));
         }
         
         return recordsImported;
@@ -1550,7 +1587,7 @@ class ProxyRouteRegistrar {
                             parseAndStoreHttpRequest(currentRequest.toString(), sessionTag);
                             recordsImported++;
                         } catch (Exception e) {
-                            errors.add("Failed to parse HTTP request: " + e.getMessage());
+                            errors.add("Failed to parse HTTP request: " + ErrorMessages.forClient(e));
                         }
                     }
                     
@@ -1574,12 +1611,12 @@ class ProxyRouteRegistrar {
                     parseAndStoreHttpRequest(currentRequest.toString(), sessionTag);
                     recordsImported++;
                 } catch (Exception e) {
-                    errors.add("Failed to parse final HTTP request: " + e.getMessage());
+                    errors.add("Failed to parse final HTTP request: " + ErrorMessages.forClient(e));
                 }
             }
             
         } catch (Exception e) {
-            errors.add("Failed to parse raw HTTP logs: " + e.getMessage());
+            errors.add("Failed to parse raw HTTP logs: " + ErrorMessages.forClient(e));
         }
         
         return recordsImported;

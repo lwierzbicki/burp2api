@@ -1,5 +1,6 @@
 package com.burp2api.handlers;
 
+import com.burp2api.utils.ErrorMessages;
 import com.burp2api.services.BCheckService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.javalin.Javalin;
@@ -44,7 +45,10 @@ public class BCheckRouteRegistrar {
         // POST /bchecks - Import a new BCheck
         app.post("/bchecks", ctx -> {
             try {
-                Map<String, Object> requestBody = objectMapper.readValue(ctx.body(), Map.class);
+                Map<String, Object> requestBody = JsonBody.readObject(ctx);
+                if (requestBody == null) {
+                    return;
+                }
                 
                 String script = (String) requestBody.get("script");
                 if (script == null || script.trim().isEmpty()) {
@@ -71,7 +75,7 @@ public class BCheckRouteRegistrar {
                 logger.error("Failed to import BCheck", e);
                 ctx.status(500).json(Map.of(
                     "error", "Internal server error",
-                    "message", "Failed to import BCheck: " + e.getMessage()
+                    "message", "Failed to import BCheck: " + ErrorMessages.forClient(e)
                 ));
             }
         });
@@ -79,7 +83,10 @@ public class BCheckRouteRegistrar {
         // POST /bchecks/import-file - Import BCheck from file
         app.post("/bchecks/import-file", ctx -> {
             try {
-                Map<String, Object> requestBody = objectMapper.readValue(ctx.body(), Map.class);
+                Map<String, Object> requestBody = JsonBody.readObject(ctx);
+                if (requestBody == null) {
+                    return;
+                }
                 
                 String filePath = (String) requestBody.get("file_path");
                 if (filePath == null || filePath.trim().isEmpty()) {
@@ -106,9 +113,58 @@ public class BCheckRouteRegistrar {
                 logger.error("Failed to import BCheck from file", e);
                 ctx.status(500).json(Map.of(
                     "error", "Internal server error",
-                    "message", "Failed to import BCheck from file: " + e.getMessage()
+                    "message", "Failed to import BCheck from file: " + ErrorMessages.forClient(e)
                 ));
             }
+        });
+        
+        // POST /bchecks/validate - Validate BCheck script security
+        app.post("/bchecks/validate", ctx -> {
+            try {
+                Map<String, Object> requestBody = JsonBody.readObject(ctx);
+                if (requestBody == null) {
+                    return;
+                }
+                
+                String script = (String) requestBody.get("script");
+                if (script == null || script.trim().isEmpty()) {
+                    ctx.status(400).json(Map.of(
+                        "error", "Missing required field",
+                        "message", "script field is required"
+                    ));
+                    return;
+                }
+                
+                Map<String, Object> validation = bCheckService.validateBCheckSecurity(script);
+                ctx.json(validation);
+                
+            } catch (Exception e) {
+                logger.error("Failed to validate BCheck script", e);
+                ctx.status(500).json(Map.of(
+                    "error", "Internal server error",
+                    "message", "Failed to validate script: " + ErrorMessages.forClient(e)
+                ));
+            }
+        });
+        
+        // Literal /bchecks/<name> routes are registered before /bchecks/{bcheckId}:
+        // Javalin dispatches to the first match, so the id route would shadow them.
+        // GET /bchecks/stats - Get BCheck statistics
+        app.get("/bchecks/stats", ctx -> {
+            Map<String, Object> stats = bCheckService.getBCheckStats();
+            ctx.json(stats);
+        });
+        
+        // GET /bchecks/templates - Get BCheck script templates
+        app.get("/bchecks/templates", ctx -> {
+            Map<String, Object> templates = getBCheckTemplates();
+            ctx.json(templates);
+        });
+        
+        // GET /bchecks/security-rules - Get security validation rules
+        app.get("/bchecks/security-rules", ctx -> {
+            Map<String, Object> rules = getSecurityRules();
+            ctx.json(rules);
         });
         
         // GET /bchecks/{bcheckId} - Get specific BCheck details
@@ -133,50 +189,6 @@ public class BCheckRouteRegistrar {
             } else {
                 ctx.status(404).json(result);
             }
-        });
-        
-        // POST /bchecks/validate - Validate BCheck script security
-        app.post("/bchecks/validate", ctx -> {
-            try {
-                Map<String, Object> requestBody = objectMapper.readValue(ctx.body(), Map.class);
-                
-                String script = (String) requestBody.get("script");
-                if (script == null || script.trim().isEmpty()) {
-                    ctx.status(400).json(Map.of(
-                        "error", "Missing required field",
-                        "message", "script field is required"
-                    ));
-                    return;
-                }
-                
-                Map<String, Object> validation = bCheckService.validateBCheckSecurity(script);
-                ctx.json(validation);
-                
-            } catch (Exception e) {
-                logger.error("Failed to validate BCheck script", e);
-                ctx.status(500).json(Map.of(
-                    "error", "Internal server error",
-                    "message", "Failed to validate script: " + e.getMessage()
-                ));
-            }
-        });
-        
-        // GET /bchecks/stats - Get BCheck statistics
-        app.get("/bchecks/stats", ctx -> {
-            Map<String, Object> stats = bCheckService.getBCheckStats();
-            ctx.json(stats);
-        });
-        
-        // GET /bchecks/templates - Get BCheck script templates
-        app.get("/bchecks/templates", ctx -> {
-            Map<String, Object> templates = getBCheckTemplates();
-            ctx.json(templates);
-        });
-        
-        // GET /bchecks/security-rules - Get security validation rules
-        app.get("/bchecks/security-rules", ctx -> {
-            Map<String, Object> rules = getSecurityRules();
-            ctx.json(rules);
         });
         
         logger.info("BCheck routes registered successfully");
