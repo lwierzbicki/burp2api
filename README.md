@@ -955,6 +955,10 @@ Run `mvn test` for Java compilation and Maven tests when Maven is installed.
 - Operational validation requires loading the built JAR into Burp.
 - Captured traffic and configured authentication material are sensitive.
 
+## Philosophy
+
+burp2api is an opinionated, open-source (not open-contribution) project, so external pull requests and suggested code patches or implementations are not needed or accepted (pull requests are restricted to the maintainer). What genuinely helps is opening an [Issue](https://github.com/lwierzbicki/burp2api/issues) with clear bug reports and reproduction steps, test cases, real-world diagnostics (including the `GET /health` output, the Burp Suite version, and the extension's Output and Errors log, with tokens and target data redacted), or feature and design directions. Security problems go through [SECURITY.md](SECURITY.md) instead.
+
 ## Acknowledgements
 
 burp2api started from [Belch](https://github.com/campbellcharlie/Belch) by
