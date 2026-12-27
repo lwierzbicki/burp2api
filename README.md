@@ -968,6 +968,4 @@ since been substantially rewritten and extended.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Includes code derived from
-[Belch](https://github.com/campbellcharlie/Belch) (Copyright (c) 2024 Charlie
-Campbell), also under the MIT License.
+[MIT](LICENSE) © 2026 Lukasz Wierzbicki. Includes code derived from [Belch](https://github.com/campbellcharlie/Belch) (Copyright (c) 2024 Charlie Campbell), also under the MIT License; `LICENSE` keeps that copyright notice alongside ours.
